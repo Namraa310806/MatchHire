@@ -67,6 +67,7 @@ def link_skill(
          evidence, evidence_created)
     """
     _validate_source(source)
+    CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
 
     candidate_skill, cs_created = CandidateSkill.objects.get_or_create(
         candidate=candidate,
@@ -108,6 +109,7 @@ def replace_source_evidence(
     if source == SOURCE_RESUME:
         raise ValueError("replace_source_evidence must not be used for resume evidence")
 
+    CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
     CandidateSkillEvidence.objects.filter(candidate=candidate, source=source).delete()
 
     written = 0
@@ -128,6 +130,8 @@ def remove_source_evidence(candidate: CandidateProfile, source: str) -> tuple[in
     """
     _validate_source(source)
 
+    CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
+
     deleted, _by_model = CandidateSkillEvidence.objects.filter(
         candidate=candidate, source=source
     ).delete()
@@ -146,6 +150,8 @@ def reconcile_candidate_skills(candidate: CandidateProfile) -> int:
     Returns:
         Number of CandidateSkill rows deleted.
     """
+    CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
+
     evidenced_skill_ids = CandidateSkillEvidence.objects.filter(
         candidate=candidate
     ).values_list("skill_id", flat=True)

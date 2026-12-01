@@ -1,0 +1,297 @@
+"""Django-facing matching service (Phase 4 Gate 4).
+
+Bridges the pure-Python v0 engine (``api.matching`` — no Django
+imports) to the ORM: builds ``CandidateInput``/``JobInput`` from
+persisted rows, fits the shared corpus vectorizer, batch-scores, and
+persists ``MatchScore`` rows idempotently.
+
+Eligibility (SPEC): only ``is_active=True`` jobs are scored — inactive
+jobs are excluded. Candidate must have a ``CandidateProfile``;
+missing experience stays ``None`` (unknown), never coerced to 0.
+
+Vectorizer: fitted once per scoring run over the eligible job corpus
+(``TfidfVectorizer.fit`` on each job's canonical skill names, jobs
+ordered by id for determinism). One vectorizer instance is shared by
+the entire batch — never ``UNIFORM_VECTORIZER`` in this path, and
+never refit per candidate. An empty corpus yields ``fit(())`` —
+uniform weights, explicitly unfitted (documented limitation).
+
+Persistence: ``MatchScore`` unique (candidate, job); upsert via
+``bulk_create(update_conflicts=True)`` inside one transaction.
+``base_score`` = ``final_score`` = total (no sponsored boost yet —
+excluded this gate). Component scores stored separately per schema.
+
+Stale-task protection: candidate inputs (profile.updated_at,
+experience, keywords, skill names) plus the eligible job-id set are
+fingerprinted before scoring and re-verified inside the same
+transaction under ``select_for_update`` on the profile row. If inputs
+changed mid-run the batch aborts without writing — a newer execution
+produces the fresh scores. Overlapping executions serialize on the
+profile row lock; the second recomputes current state, so writes are
+always of the latest inputs (idempotent upsert makes duplicates
+harmless).
+"""
+
+import hashlib
+from decimal import Decimal
+
+from django.db import transaction
+from django.utils import timezone
+
+from api.matching import (
+    CandidateInput,
+    JobInput,
+    TfidfVectorizer,
+    score_batch,
+)
+from api.matching.batch import ScoredJob
+from api.models import CandidateProfile, CandidateSkill, Job, JobSkill, MatchScore
+
+_SCORE_QUANTUM = Decimal("0.0001")
+
+
+def _dec(value) -> float | None:
+    return float(value) if value is not None else None
+
+
+def _candidate_skill_names(profile: CandidateProfile) -> list[str]:
+    return sorted(
+        CandidateSkill.objects.filter(candidate=profile)
+        .order_by("skill__name")
+        .values_list("skill__name", flat=True)
+    )
+
+
+def _job_skill_names(job: Job) -> list[str]:
+    return list(
+        JobSkill.objects.filter(job=job)
+        .order_by("skill__name")
+        .values_list("skill__name", flat=True)
+    )
+
+
+def candidate_input_for(profile: CandidateProfile) -> CandidateInput:
+    """Build the matcher input from persisted candidate data only.
+
+    Skills come from ``CandidateSkill`` (the merged evidence-resolved
+    set); no new skills are inferred. Experience stays ``None`` when
+    unknown. Domain keywords come from the stored extraction.
+    """
+    return CandidateInput.from_iterables(
+        skills=_candidate_skill_names(profile),
+        domain_keywords=list(profile.extracted_domain_keywords or []),
+        total_experience_years=_dec(profile.total_experience_years),
+    )
+
+
+def job_input_for(job: Job) -> JobInput:
+    """Build the matcher input from a Job row and its JobSkill rows."""
+    return JobInput.from_iterables(
+        skills=_job_skill_names(job),
+        domain_keywords=list(job.domain_keywords or []),
+        experience_min_years=_dec(job.experience_min_years),
+        experience_max_years=_dec(job.experience_max_years),
+    )
+
+
+def eligible_jobs() -> list[Job]:
+    """Jobs eligible for matching: active only (SPEC feed rule)."""
+    return list(Job.objects.filter(is_active=True).order_by("id"))
+
+
+def fit_corpus_vectorizer(jobs: list[Job]) -> TfidfVectorizer:
+    """Fit IDF once over the eligible job skill corpus.
+
+    Deterministic: jobs are already ordered by id; each job contributes
+    one document = its canonical skill-name set. An empty corpus yields
+    ``fit(())`` — uniform weights, explicitly unfitted.
+    """
+    return TfidfVectorizer.fit([_job_skill_names(job) for job in jobs])
+
+
+def _job_corpus_fingerprint(jobs: list[Job]) -> str:
+    """Hash of every job-side scoring input, not just job ids.
+
+    Covers per job: id, is_active, experience bounds, domain keywords,
+    and the canonical skill-name set — the full JobInput content plus
+    eligibility. JobSkill rows are read fresh here; writers mutate them
+    only while holding the parent Job row lock, so under the shared
+    locking contract these reads are stable.
+    """
+    payload = repr(
+        [
+            (
+                job.id,
+                job.is_active,
+                str(job.experience_min_years),
+                str(job.experience_max_years),
+                sorted(job.domain_keywords or []),
+                _job_skill_names(job),
+            )
+            for job in jobs
+        ]
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _input_fingerprint(profile: CandidateProfile, jobs: list[Job]) -> str:
+    """Hash of every input that can change a score for this run."""
+    payload = repr(
+        (
+            str(profile.updated_at),
+            str(profile.total_experience_years),
+            sorted(profile.extracted_domain_keywords or []),
+            _candidate_skill_names(profile),
+            _job_corpus_fingerprint(jobs),
+        )
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def score_candidate_for_jobs(
+    profile: CandidateProfile,
+    jobs: list[Job] | None = None,
+) -> tuple[TfidfVectorizer, list[ScoredJob]]:
+    """Score one candidate against eligible jobs (compute only, no writes).
+
+    Returns the shared vectorizer (for inspection/tests) and the
+    deterministically ordered results.
+    """
+    jobs = eligible_jobs() if jobs is None else jobs
+    vectorizer = fit_corpus_vectorizer(jobs)
+    candidate = candidate_input_for(profile)
+    pairs = [(job.id, job_input_for(job)) for job in jobs]
+    return vectorizer, score_batch(candidate, pairs, vectorizer)
+
+
+def _to_decimal(value: float) -> Decimal:
+    return Decimal(str(value)).quantize(_SCORE_QUANTUM)
+
+
+def _persist_scores(profile: CandidateProfile, scored: list[ScoredJob]) -> int:
+    """Upsert MatchScore rows and delete rows for ineligible jobs.
+
+    Caller must hold ``transaction.atomic`` and the profile row lock.
+    Returns number of rows written.
+    """
+    rows = [
+        MatchScore(
+            candidate=profile,
+            job_id=s.job_id,
+            base_score=_to_decimal(s.result.total_score),
+            final_score=_to_decimal(s.result.total_score),
+            skill_similarity=_to_decimal(s.result.skill_similarity),
+            experience_match=_to_decimal(s.result.experience_match),
+            keyword_overlap=_to_decimal(s.result.keyword_overlap),
+        )
+        for s in scored
+    ]
+    if rows:
+        MatchScore.objects.bulk_create(
+            rows,
+            update_conflicts=True,
+            unique_fields=["candidate", "job"],
+            update_fields=[
+                "base_score",
+                "final_score",
+                "skill_similarity",
+                "experience_match",
+                "keyword_overlap",
+                "updated_at",
+            ],
+        )
+    # Stale rows: scores for jobs no longer in the eligible set are
+    # removed so a closed job cannot surface a fresh-looking match.
+    eligible_ids = [s.job_id for s in scored]
+    MatchScore.objects.filter(candidate=profile).exclude(
+        job_id__in=eligible_ids
+    ).delete()
+    return len(rows)
+
+
+def compute_and_persist_matches(profile_id: int) -> dict:
+    """Full Gate-4 scoring run for one candidate. Called by Celery task.
+
+    Returns a status dict. Raises only on unexpected DB errors so
+    Celery retry conventions apply.
+
+    Locking contract (shared with all scoring-input writers):
+
+    - CandidateProfile row first (``select_for_update``).
+    - Then Job rows in ascending id order (``select_for_update``).
+    - CandidateSkill/CandidateSkillEvidence writers must hold the
+      profile lock; Job/JobSkill/domain_keywords/experience/is_active
+      writers must hold the corresponding Job row lock.
+    - No writer locks jobs-then-profile, so profile-then-jobs(id) order
+      is deadlock-free.
+
+    All scoring inputs are read AFTER the locks are held, so the
+    fingerprint before/after is defensive validation, not the primary
+    guard -- the row locks are what prevent the final-check-to-commit
+    race (a writer cannot commit between check and commit because it
+    blocks on the same rows we hold).
+    """
+    with transaction.atomic():
+        profile = (
+            CandidateProfile.objects.select_for_update()
+            .select_related("user")
+            .get(pk=profile_id)
+        )
+        # Eligible ids first (unlocked read is fine — membership is
+        # re-filtered under the row locks below), then lock the job
+        # rows in deterministic id order.
+        eligible_ids = list(
+            Job.objects.filter(is_active=True)
+            .order_by("id")
+            .values_list("id", flat=True)
+        )
+        jobs = list(
+            Job.objects.select_for_update()
+            .filter(pk__in=eligible_ids, is_active=True)
+            .order_by("id")
+        )
+        before = _input_fingerprint(profile, jobs)
+
+        vectorizer, scored = score_candidate_for_jobs(profile, jobs)
+
+        # Defensive re-validation (locks already prevent changes to
+        # locked rows; this catches contract-violating writers).
+        profile.refresh_from_db()
+        after = _input_fingerprint(profile, jobs)
+        if after != before:
+            return {
+                "status": "stale",
+                "candidate_id": profile_id,
+                "reason": "inputs changed during scoring; newer run required",
+            }
+
+        # Phantom-insertion guard: re-query CURRENT eligible job ids.
+        # The fingerprint above only covers the locked job set; a new
+        # active Job committed after our initial read is invisible to
+        # it. Under READ COMMITTED this fresh SELECT sees it. If the
+        # eligible set changed, abort with zero writes — the next run
+        # scores the complete set. NOTE: this detects insertions
+        # committed BEFORE this check only; an insertion committing
+        # after it (but before our COMMIT) is still possible and is
+        # handled by the next triggered run — no absolute
+        # latest-state guarantee is claimed.
+        current_ids = set(
+            Job.objects.filter(is_active=True).values_list("id", flat=True)
+        )
+        if current_ids != {j.id for j in jobs}:
+            return {
+                "status": "stale",
+                "candidate_id": profile_id,
+                "reason": "eligible job set changed during scoring",
+            }
+
+        written = _persist_scores(profile, scored)
+        return {
+            "status": "completed",
+            "candidate_id": profile_id,
+            "jobs_scored": len(scored),
+            "scores_written": written,
+            "vectorizer_corpus_fitted": vectorizer.is_corpus_fitted,
+            "corpus_size": vectorizer.document_count,
+            "computed_at": timezone.now().isoformat(),
+        }

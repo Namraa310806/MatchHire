@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from django.db import transaction
 
+from api.extraction.domain_keywords import extract_domain_keywords
 from api.models import IngestionSource, Job, JobSkill, Skill
 
 from .hashing import compute_job_hash
@@ -183,7 +184,12 @@ def _perform_upsert(records: list[JobRecord]) -> IngestionResult:
 
     for source_id, source_records in records_by_source.items():
         # Fetch existing jobs for this source
-        existing_jobs = Job.objects.filter(source_id=source_id).select_related("company")
+        existing_jobs = (
+            Job.objects.filter(source_id=source_id)
+            .select_related("company")
+            .select_for_update(of=["self"])
+            .order_by("id")
+        )
 
         # Build lookup maps
         existing_by_external_id: dict[str, Job] = {}
@@ -237,6 +243,23 @@ def _perform_upsert(records: list[JobRecord]) -> IngestionResult:
     )
 
 
+def _job_domain_keywords(record: JobRecord) -> list[str]:
+    """Extract canonical domain keywords from a job record's text fields.
+
+    Uses the shared Phase 3A extractor over title + description +
+    requirements. Domain keywords are stored separately from required
+    skills (JobSkill) — they feed only the keyword_overlap signal.
+    Returns a sorted list of canonical keyword names ([] when no text
+    yields vocabulary hits).
+    """
+    text = "\n".join(
+        part
+        for part in (record.title, record.description, record.requirements)
+        if part
+    )
+    return [m.keyword for m in extract_domain_keywords(text)]
+
+
 def _create_job(record: JobRecord, job_hash: str) -> Job:
     """Create a new Job from a JobRecord.
 
@@ -271,6 +294,7 @@ def _create_job(record: JobRecord, job_hash: str) -> Job:
         posted_date=record.posted_date,
         job_hash=job_hash,
         is_active=True,
+        domain_keywords=_job_domain_keywords(record),
     )
     return job
 
@@ -302,6 +326,7 @@ def _update_job(job: Job, record: JobRecord, job_hash: str) -> None:
     job.application_url = record.application_url
     job.posted_date = record.posted_date
     job.job_hash = job_hash
+    job.domain_keywords = _job_domain_keywords(record)
     # last_seen_at is updated by auto_now=True
     job.save()
 

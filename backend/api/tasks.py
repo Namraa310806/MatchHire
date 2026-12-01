@@ -1141,3 +1141,46 @@ def _github_retry_or_fail(
             raise task.retry(countdown=retry_after, exc=exc) from None
         raise task.retry(exc=exc) from None
     github_status.fail_status(task_id, category)
+
+
+@shared_task(
+    bind=True,
+    max_retries=3,
+    default_retry_delay=30,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    queue="match_queue",
+)
+def compute_matches(self, candidate_id: int) -> dict[str, Any]:
+    """Score one candidate against all eligible jobs and persist MatchScore.
+
+    Args:
+        candidate_id: CandidateProfile ID to score.
+
+    Returns:
+        Status dict: completed/stale/skipped + counts. Scoring logic
+        lives in ``api.matching_service``; this task only validates,
+        delegates, and applies retry conventions.
+    """
+    from api.matching_service import compute_and_persist_matches
+
+    try:
+        profile = CandidateProfile.objects.get(pk=candidate_id)
+    except CandidateProfile.DoesNotExist:
+        logger.warning(f"compute_matches: candidate {candidate_id} not found")
+        return {"status": "skipped", "candidate_id": candidate_id,
+                "reason": "candidate_not_found"}
+
+    try:
+        result = compute_and_persist_matches(profile.id)
+        logger.info(
+            f"compute_matches: candidate={candidate_id} "
+            f"status={result['status']} jobs={result.get('jobs_scored')}"
+        )
+        return result
+    except Exception as exc:
+        logger.exception(f"compute_matches: candidate={candidate_id} failed")
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc) from None
+        raise

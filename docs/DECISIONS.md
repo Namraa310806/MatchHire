@@ -1955,3 +1955,83 @@ is deferred to the integration/eval gates.
   `api/tests/test_matching/test_properties.py`. Full suite green:
   801 passed, 3 skipped; property file 28 passed incl. complete
   10,000-pair sweep. Details in docs/CORRECTNESS.md.
+
+## Phase 4 Gate 4: Job Vectors, Batch Scoring & Persistence
+
+### Job Domain Keywords Storage
+**Status:** Implemented
+
+**Final Decision:**
+- `Job.domain_keywords` is a `JSONField(default=list, blank=True)`
+  storing canonical domain-keyword names — mirrors the existing
+  `CandidateProfile.extracted_domain_keywords` convention. Kept
+  separate from `JobSkill` (required skills); keywords feed only the
+  `keyword_overlap` signal.
+- Extraction uses the shared Phase 3A `extract_domain_keywords()` over
+  title + description + requirements inside `ingestion/persistence.py`
+  (`_job_domain_keywords`), so both create and update paths — and
+  therefore re-ingestion — stay consistent. No second extractor.
+- Backfill: `manage.py backfill_job_domain_keywords` (dry-run default,
+  `--commit` to apply, `--limit`). Idempotent: deterministic extraction,
+  `bulk_update` only rows whose stored list differs.
+
+### Job Corpus Vectorizer Fitting
+**Status:** Implemented
+
+**Final Decision:**
+- Per DECISIONS Gate 1: the vectorizer is fitted once per scoring run
+  over the eligible job corpus (`TfidfVectorizer.fit` on each active
+  job's canonical skill names, jobs ordered by id → deterministic).
+  One instance is shared by the whole batch; `UNIFORM_VECTORIZER` is
+  never used in the production path.
+- Vectors are computed in-memory per batch (sparse dicts); no job-vector
+  schema was added — corpus-fitted IDF makes ingestion-time precompute
+  stale on every corpus change, so per-run fitting is the honest
+  procedure for this vectorizer design.
+- Refresh semantics: every `compute_matches` run refits over the
+  *current* active job set, so IDF always reflects the live corpus.
+  Empty corpus → `fit(())` → uniform weights, `is_corpus_fitted=False`
+  (explicit, documented; scores still bounded).
+
+### Batch Scoring Architecture
+**Status:** Implemented
+
+**Final Decision:**
+- `api/matching/batch.py::score_batch` is pure Python (no Django): one
+  shared vectorizer, per-pair `match()` calls, deterministic ordering
+  (-total_score, job_id). Batch ≡ individual `match()` by construction;
+  equivalence is test-asserted.
+- `api/matching_service.py` is the only Django-aware layer: ORM
+  adapters (`candidate_input_for`, `job_input_for`), eligibility
+  (`is_active=True` only), vectorizer fitting, persistence.
+- Eligibility: active jobs only (SPEC feed rule). No location/salary
+  filtering — those are soft signals for later gates, not eligibility.
+
+### MatchScore Persistence & Stale Protection
+**Status:** Implemented
+
+**Final Decision:**
+- `base_score` = `final_score` = total score (sponsored boost excluded
+  this gate); three components stored separately, quantized to 4dp.
+- Upsert via `bulk_create(update_conflicts=True, unique_fields=
+  ["candidate","job"])` inside `transaction.atomic` — idempotent,
+  no duplicate rows, no per-field writes.
+- Stale rows: after upsert, the candidate's MatchScore rows for jobs
+  outside the eligible set are deleted in the same transaction.
+- Stale-task protection: input fingerprint (profile.updated_at,
+  experience, keywords, skill names, eligible job ids) verified inside
+  the transaction under `select_for_update` on the profile row;
+  mismatch → status "stale", zero writes. Overlapping executions
+  serialize on the row lock and recompute current state.
+- No public/admin write path added; existing protections untouched.
+
+### compute_matches Task
+**Status:** Implemented
+
+**Final Decision:**
+- `api.tasks.compute_matches(candidate_id)` on `match_queue`,
+  bind=True, max_retries=3, backoff — same conventions as
+  `parse_resume_task`. Validates candidate existence (missing →
+  "skipped"), delegates all logic to `matching_service`, retries on
+  unexpected exceptions. Eager-mode Celery used in tests; no real
+  broker exercised.
