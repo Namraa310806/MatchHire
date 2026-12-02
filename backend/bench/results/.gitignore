@@ -1,0 +1,3 @@
+# Raw benchmark output is machine-specific — never commit it.
+*
+!.gitignore
