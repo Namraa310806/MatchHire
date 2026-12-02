@@ -2035,3 +2035,201 @@ is deferred to the integration/eval gates.
   "skipped"), delegates all logic to `matching_service`, retries on
   unexpected exceptions. Eager-mode Celery used in tests; no real
   broker exercised.
+
+---
+
+## Phase 4 Gate 5 — Redis Caching and Cache Invalidation
+
+### Cache Key Schema and TTLs
+**Status:** Implemented
+
+**Final Decision:**
+- `match:{candidate_id}:{job_id}` — one persisted `MatchScore`
+  (TTL 24h). `candidate_id` is the `CandidateProfile` id, the same
+  identifier `MatchScore.candidate` and `compute_matches` use.
+- `match:{candidate_id}:top50` — top-50 ranked `{job_id, scores}`
+  (TTL 24h), ordered `final_score` desc, `job_id` asc (same ordering
+  as `score_batch` and the `top_match_scores` DB fallback).
+- `jobs:list:{filter_hash}` — one canonical job-list page (TTL 1h).
+  `filter_hash` = SHA-256 of canonical JSON `{filters, ordering, page,
+  page_size}`; dict keys sorted, list values order-normalized, so
+  equivalent filter combinations always hash identically and every
+  result-affecting dimension (filters + pagination + ordering) is in
+  the identity.
+- TTLs are centralized constants in `api/cache_service.py`
+  (`MATCH_ENTRY_TTL`, `TOP50_TTL`, `JOBS_LIST_TTL`,
+  `GENERATION_TTL`) — no magic numbers elsewhere.
+- No additional cache families were added (no company-list cache, per
+  the gate scope).
+
+### Serialization Format
+**Status:** Implemented
+
+**Final Decision:**
+- Values are UTF-8 JSON envelopes `{"v": 1, "gen": ..., "data": ...}`
+  stored through the Django cache backend (RedisCache in deployment,
+  locmem in tests). `v` is a payload version for forward compatibility.
+- Match payloads embed `gen: {"c": <candidate gen>, "j": <job gen>}`;
+  job-list payloads embed `gen: <jobs-list gen>`.
+- Score components are stored as decimal strings (MatchScore
+  precision is preserved exactly; no float rounding).
+- Malformed JSON, wrong version, wrong-shaped `data`, or stale
+  generations all decode to a cache miss — never an exception.
+
+### Cache Service Architecture
+**Status:** Implemented
+
+**Final Decision:**
+- Single module `api/cache_service.py` owns ALL key construction,
+  serialization, TTLs, and generation counters — no other module
+  builds these keys (the old `match:scores:candidate:{id}` stub key
+  is gone).
+- Uses the existing `django.core.cache` backend/connection
+  (`CACHES["default"]` → Redis DB 1); no second pool or client.
+- Operations: `get/set` for match scores and top-50,
+  `store_match_results` (post-commit batch populate),
+  `jobs_list_filter_hash`/`get_jobs_list`/`set_jobs_list`/
+  `set_jobs_list_with_generation`, and the invalidation functions
+  below. No generic caching framework, no `KEYS`/`SCAN` anywhere.
+
+### Generation-Based Invalidation (race protection)
+**Status:** Implemented
+
+**Final Decision:**
+- Delete-only invalidation was rejected: a request that read
+  PostgreSQL before a mutation could write its stale result into Redis
+  AFTER the delete, resurrecting stale data.
+- Instead, monotonic counters (Redis `INCR` via Django cache,
+  30-day TTL refreshed on bump):
+  - `match:cgen:{candidate_id}` — bumped by candidate mutations.
+  - `match:jgen` — bumped by job mutations; embedded in EVERY match
+    payload, so any job insert/content-update/deactivation
+    conservatively invalidates all candidates' match caches.
+  - `match:epoch:{candidate_id}` — bumped INSIDE the scoring
+    transaction by every successful `compute_and_persist_matches`
+    run. Scoring runs serialize on the profile row lock, so epoch
+    order equals commit order; `store_match_results` stamps payloads
+    with the epoch returned by `advance_score_epoch` and skips the
+    write entirely if the epoch (or either generation) has already
+    moved on — an older overlapping run can neither overwrite nor
+    leave servable a newer run's cache contents.
+  - `jobs:list:gen` — bumped by the same job mutations.
+- Writers capture generations BEFORE reading PostgreSQL
+  (`capture_match_generations`, `jobs_list_generation_snapshot`) and
+  stamp payloads with them. An invalidation landing mid-read produces
+  a payload whose counters no longer match — readers treat it as a
+  miss. `store_match_results` and `set_jobs_list_with_generation`
+  additionally re-verify counters immediately before writing and
+  skip superseded fills.
+- Invalidation = `INCR` only; old payloads expire via TTL. There is
+  no delete window and no unbounded key enumeration.
+
+### Invalidation Coverage
+**Status:** Implemented
+
+**Final Decision:**
+- Candidate side: `invalidate_matching_caches(candidate_id)`
+  (resume/services.py) now bumps `match:cgen:{id}`. Existing callers
+  cover every current scoring-input mutation path: resume extraction
+  persist (parse_resume_task), GitHub sync persist
+  (sync_github_profile_task), and GitHub disconnect
+  (GitHubConnectionView.delete). Manual `link_skill` callers (seed
+  command, tests) do not invalidate — documented limitation; the
+  Phase 5 profile APIs must call the same hook.
+- Job side: `bulk_upsert_jobs` calls `invalidate_job_caches()` after
+  commit when `jobs_created > 0` or `jobs_updated > 0` (content-hash
+  changes only; `last_seen_at`-only touches do NOT invalidate).
+  `backfill_job_domain_keywords --commit` invalidates likewise
+  (domain_keywords feed list filters and keyword_overlap).
+- Job deactivation: NO production path sets `is_active=False` yet
+  (admin is fully read-only; `consecutive_misses` logic is unimplemented).
+  When it lands it MUST call `invalidate_job_caches()` — recorded as
+  a requirement, not silently assumed.
+- Successful `compute_and_persist_matches` runs POPULATE the caches
+  (they are refreshes, not invalidations). "stale"/failed runs write
+  nothing. Overlapping-run fencing: each successful run advances
+  `match:epoch:{id}` inside its locked transaction; post-commit cache
+  writes are stamped with that epoch and skipped if a newer epoch (or
+  any invalidation) has landed — commit order, not write order,
+  determines which payload is servable.
+
+### Match Cache Integration
+**Status:** Implemented
+
+**Final Decision:**
+- `compute_and_persist_matches` captures match generations before the
+  scoring transaction, advances the score epoch inside it (under the
+  profile row lock), and after the `transaction.atomic` block commits,
+  `store_match_results` writes one `match:{uid}:{jid}` per persisted
+  row plus `match:{uid}:top50` — values taken from the persisted
+  `MatchScore` rows, never recomputed. The write is fenced: it is
+  skipped unless candidate gen, job gen, and epoch all still match
+  this run's stamps.
+- Cache misses fall back to PostgreSQL via `match_score_for` /
+  `top_match_scores` helpers (top-N ordering: `final_score` desc,
+  `job_id` asc — identical to batch ordering).
+- Scoring formula, vectorizer, weights, and MatchScore schema are
+  unchanged; Gate 1–4 semantics preserved (all prior tests pass).
+
+### Job-List Cache Integration Boundary
+**Status:** Implemented (layer only — no endpoint exists yet)
+
+**Final Decision:**
+- No jobs-list API exists (Phase 5 scope). The reusable caching layer
+  (`jobs_list_filter_hash`, `get/set_jobs_list`, generation snapshot +
+  stamped write) is implemented and tested — it is a layer, NOT an
+  operationally integrated endpoint; Phase 5 owns the endpoint and
+  MUST call `jobs_list_generation_snapshot()` BEFORE its DB query and
+  `set_jobs_list_with_generation()` after (which re-verifies the
+  generation immediately before writing). Only non-user-specific,
+  JSON-serializable page payloads may be stored under `jobs:list:*`.
+
+### Redis Outage Behavior
+**Status:** Implemented
+
+**Final Decision:**
+- Every cache operation catches backend errors: reads → miss,
+  writes → logged warning + False, invalidation → logged error +
+  no-op. Callers never see Redis exceptions; DB transactions are
+  unaffected.
+- Invalidation failure means stale entries live until TTL (≤24h) —
+  logged at ERROR so it is detectable; recovery is TTL expiry, no
+  manual repair path exists yet.
+- Malformed/foreign payloads decode to misses. No sensitive candidate
+  data is logged (keys contain only ids; payloads are never logged).
+
+### Consistency Guarantees and Limitations
+**Status:** Implemented
+
+**Final Decision:**
+- Bounded staleness, precisely: invalidation is NOT atomic with the
+  DB commit (Redis and PostgreSQL share no transaction). A fill that
+  read pre-commit data and writes after commit but before the
+  generation INCR yields a payload stamped with the still-current
+  generation — servable until the INCR lands (the invalidation call
+  immediately follows the commit in the same task; typically
+  sub-second). "Stale data can never be served" is NOT claimed.
+- Invalidation failure: the INCR is logged at ERROR and entries live
+  until TTL (≤24h match / 1h job-list). During a FULL Redis outage
+  reads also fail → misses → DB fallback, so outage-correlated
+  invalidation failure cannot serve stale data; a partial failure
+  (reads/writes work, INCR fails) is bounded by TTL only.
+- Limitations: (a) job-side invalidation is global — one job change
+  misses every candidate's match cache (chosen over unbounded
+  SCAN/KEYS); (b) generation/epoch counters depend on Redis
+  availability — during an outage reads degrade to misses,
+  invalidations to no-ops, epoch advance to -1 (payloads become
+  misses); (c) `match_score_for`/`top_match_scores` are DB fallbacks
+  for the future endpoint — no read API exists yet; (d) direct ORM
+  writes bypassing `bulk_upsert_jobs`/`invalidate_job_caches` or the
+  candidate invalidation hook (future deactivation, expiration,
+  admin, profile-edit paths) MUST call the hooks explicitly — there
+  is no model signal; (e) check-then-write counter verification is
+  not atomic — a mutation landing in the residual microsecond window
+  can produce a payload readers reject as a miss (safe direction).
+- Real Redis is UNVERIFIED on this machine (no server running):
+  locmem tests and mocked `RedisError` cover logic, not real `INCR`/
+  `touch`/conn-pool concurrency. Deployment verification item:
+  exercise invalidation and overlapping `compute_matches` runs
+  against the compose Redis before relying on the latency bounds
+  above.

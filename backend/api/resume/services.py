@@ -15,9 +15,9 @@ import logging
 from decimal import Decimal
 from typing import Any
 
-from django.core.cache import cache
 from django.db import transaction
 
+from api import cache_service
 from api.evidence import SOURCE_RESUME, link_skill
 from api.extraction import (
     DomainKeywordMatch,
@@ -29,19 +29,17 @@ from api.models import CandidateProfile, Skill
 
 logger = logging.getLogger(__name__)
 
-# Cache key conventions for matching. The matching engine is not yet
-# implemented; these keys document the invalidation interface it must use.
-MATCH_SCORES_CACHE_KEY = "match:scores:candidate:{candidate_id}"
-
-
 def invalidate_matching_caches(candidate_id: int) -> None:
     """Invalidate cached match data derived from a candidate profile.
 
-    Minimal documented interface until the matching engine lands: removes
-    the candidate's cached match-score set. Safe to call when no cache
-    entries exist.
+    Bumps the candidate's match generation (Gate 5): every
+    ``match:{uid}:*`` payload stamped with the previous generation
+    becomes a miss on next read. PostgreSQL ``MatchScore`` rows remain
+    authoritative; recomputation is triggered separately. Safe to call
+    when no cache entries exist; Redis failures are logged inside
+    ``cache_service`` and never raise.
     """
-    cache.delete(MATCH_SCORES_CACHE_KEY.format(candidate_id=candidate_id))
+    cache_service.invalidate_candidate_matches(candidate_id)
 
 
 @transaction.atomic

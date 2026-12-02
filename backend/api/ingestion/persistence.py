@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from django.db import transaction
 
+from api import cache_service
 from api.extraction.domain_keywords import extract_domain_keywords
 from api.models import IngestionSource, Job, JobSkill, Skill
 
@@ -76,6 +77,13 @@ def bulk_upsert_jobs(
     # Perform upsert in a transaction
     with transaction.atomic():
         result = _perform_upsert(valid_records)
+
+    # Job-list and match caches are only stale when listing content or
+    # scoring inputs actually changed — last_seen_at-only touches do not
+    # count. Invalidation runs after commit so readers never see a
+    # generation bump for uncommitted data.
+    if result.jobs_created or result.jobs_updated:
+        cache_service.invalidate_job_caches()
 
     result.jobs_processed = len(records)
     result.validation_errors = validation_errors

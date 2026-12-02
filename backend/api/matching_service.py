@@ -38,6 +38,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 
+from api import cache_service
 from api.matching import (
     CandidateInput,
     JobInput,
@@ -168,11 +169,12 @@ def _to_decimal(value: float) -> Decimal:
     return Decimal(str(value)).quantize(_SCORE_QUANTUM)
 
 
-def _persist_scores(profile: CandidateProfile, scored: list[ScoredJob]) -> int:
+def _persist_scores(profile: CandidateProfile, scored: list[ScoredJob]) -> list[MatchScore]:
     """Upsert MatchScore rows and delete rows for ineligible jobs.
 
     Caller must hold ``transaction.atomic`` and the profile row lock.
-    Returns number of rows written.
+    Returns the persisted MatchScore rows (for post-commit cache
+    population); their field values are the authoritative cache payload.
     """
     rows = [
         MatchScore(
@@ -206,7 +208,7 @@ def _persist_scores(profile: CandidateProfile, scored: list[ScoredJob]) -> int:
     MatchScore.objects.filter(candidate=profile).exclude(
         job_id__in=eligible_ids
     ).delete()
-    return len(rows)
+    return rows
 
 
 def compute_and_persist_matches(profile_id: int) -> dict:
@@ -230,7 +232,18 @@ def compute_and_persist_matches(profile_id: int) -> dict:
     guard -- the row locks are what prevent the final-check-to-commit
     race (a writer cannot commit between check and commit because it
     blocks on the same rows we hold).
+
+    Cache (Gate 5): match generations are captured BEFORE the
+    transaction; a score epoch is advanced INSIDE it (under the
+    profile row lock, so epoch order == commit order) and, after a
+    successful commit, the persisted rows populate ``match:{uid}:{jid}``
+    and ``match:{uid}:top50`` stamped with those values. "stale"/failed
+    runs write nothing to the cache. The epoch fences overlapping runs:
+    a delayed post-commit write from an older run carries a lower epoch
+    and readers reject it. Cache failures are logged and swallowed
+    inside ``cache_service`` (epoch failure degrades to -1 → misses).
     """
+    generations = cache_service.capture_match_generations(profile_id)
     with transaction.atomic():
         profile = (
             CandidateProfile.objects.select_for_update()
@@ -285,13 +298,45 @@ def compute_and_persist_matches(profile_id: int) -> dict:
                 "reason": "eligible job set changed during scoring",
             }
 
-        written = _persist_scores(profile, scored)
-        return {
+        rows = _persist_scores(profile, scored)
+        # Fencing token for the post-commit cache write. Advanced inside
+        # the transaction while holding the profile row lock, so epoch
+        # order equals commit order across overlapping runs. A Redis
+        # failure returns -1 (payloads then degrade to misses).
+        score_epoch = cache_service.advance_score_epoch(profile_id)
+        outcome = {
             "status": "completed",
             "candidate_id": profile_id,
             "jobs_scored": len(scored),
-            "scores_written": written,
+            "scores_written": len(rows),
             "vectorizer_corpus_fitted": vectorizer.is_corpus_fitted,
             "corpus_size": vectorizer.document_count,
             "computed_at": timezone.now().isoformat(),
         }
+
+    # Past this point the transaction has committed. Populate the match
+    # caches from the persisted rows only — never from in-memory scores.
+    cache_service.store_match_results(
+        profile.id, generations, rows, score_epoch
+    )
+    return outcome
+
+
+def match_score_for(candidate_id: int, job_id: int) -> MatchScore | None:
+    """Authoritative DB fallback for one persisted match score."""
+    result: MatchScore | None = MatchScore.objects.filter(
+        candidate_id=candidate_id, job_id=job_id
+    ).first()
+    return result
+
+
+def top_match_scores(profile: CandidateProfile, limit: int = cache_service.TOP_MATCHES_LIMIT) -> list[MatchScore]:
+    """Authoritative DB fallback for the ranked top-N match list.
+
+    Ordering matches the batch scorer and the top-50 cache payload:
+    ``final_score`` descending, ties broken by ``job_id`` ascending.
+    """
+    return list(
+        MatchScore.objects.filter(candidate=profile)
+        .order_by("-final_score", "job_id")[:limit]
+    )
