@@ -2233,3 +2233,123 @@ is deferred to the integration/eval gates.
   exercise invalidation and overlapping `compute_matches` runs
   against the compose Redis before relying on the latency bounds
   above.
+
+---
+
+## Phase 4 Gate 7: Sponsored Ranking
+
+### Sponsored Boost Eligibility and Threshold
+**Status:** Implemented (threshold APPROVED by stakeholder at Gate 7 kickoff)
+
+**Final Decision:**
+- A job receives a sponsored boost only when ALL of the following hold:
+  `Job.is_sponsored` is true, `Job.sponsored_boost` is a finite Decimal
+  in `[0.0, 0.15]`, and the candidate-specific `base_score >= 0.40`
+  (inclusive — approved over the SPEC's proposed strict `> 0.40`).
+- `final_score = min(base_score + sponsored_boost, 1.0)`, quantized to
+  4 decimal places like every other persisted score.
+- Missing or invalid sponsorship data fails safe: `None`, non-finite,
+  negative, or `> 0.15` boost values contribute `0.0` — they can never
+  produce a boost and never raise during scoring.
+- `base_score` and all three component scores are computed by the
+  unmodified organic engine and persisted untouched; sponsorship is
+  applied only when writing `final_score` in
+  `matching_service._persist_scores`. The organic matching formula,
+  batch scorer, and eval path are unchanged.
+
+**Reasoning:**
+- Separating relevance (`base_score`) from monetization (`final_score`)
+  preserves candidate trust; the displayed match percentage remains the
+  honest organic score.
+- The threshold prevents boosts from manufacturing matches for
+  low-relevance jobs; the inclusive `>=` boundary was chosen by
+  stakeholder approval.
+- Fail-safe handling of malformed boost data keeps a bad admin entry
+  from corrupting rankings.
+
+**Alternatives Considered:**
+- Strict `> 0.40`: rejected in favor of inclusive `>=` (approved).
+- Boost applied inside the pure matching engine: rejected — the engine
+  has no job-model access and must stay sponsorship-blind.
+- Model-level `validators` on `sponsored_boost`: deferred — invalid
+  values already fail safe at scoring; adding validators would create a
+  migration for no behavioral gain.
+
+---
+
+### Sponsored Placement Cap and Tie-Breaking
+**Status:** Implemented (cap APPROVED by stakeholder at Gate 7 kickoff)
+
+**Final Decision:**
+- Cap: at most `2` sponsored entries within the first `10` positions
+  of the ranked list (`api.sponsorship.SPONSORED_RANK_CAP` /
+  `SPONSORED_RANK_WINDOW` — constants in `api/sponsorship.py`).
+  STRICT, approved at remediation: the cap holds for every input size,
+  including feeds smaller than the window.
+- Enforcement: `rank_with_sponsored_cap` sorts by
+  `(-final_score, job_id)`, then defers sponsored entries beyond the
+  cap to position `WINDOW + 1` onward, preserving relative order. The
+  same function orders both the DB fallback (`top_match_scores`) and
+  the top-50 cache payload, so cached and DB rankings agree.
+- Small-feed rule (strict): when fewer than `WINDOW` non-deferred
+  entries exist, excess sponsored entries cannot be demoted beyond
+  position 10, so they are EXCLUDED from the returned ranking rather
+  than allowed to violate the cap. Exclusion is a ranking-window rule
+  only — `MatchScore` rows and per-job cache entries are unaffected.
+- Tie-break: `final_score` descending, `job_id` ascending — the
+  pre-existing deterministic rule, kept unchanged. SPEC's
+  posted-date-newest-first tie-break and "sponsorship tier" ordering
+  were explicitly NOT adopted: no tier field exists, `posted_date` is
+  nullable, and changing the established ordering would alter Gate 4/5
+  behavior. Recorded here as the authoritative deviation.
+- Documented limitation (removed at remediation): the cap previously
+  degraded to best-effort on small feeds; it is now strict — excess
+  sponsored entries are excluded from the visible ranking window when
+  they cannot be demoted past position 10.
+
+**Reasoning:**
+- The cap bounds sponsored density in the visible feed without hiding
+  matches entirely.
+- Keeping `job_id` tie-break preserves determinism and all existing
+  ordering guarantees/tests.
+
+---
+
+### Sponsorship Data Edit Path and Cache Invalidation
+**Status:** Implemented
+
+**Final Decision:**
+- `JobAdmin.has_change_permission` now returns `True`, but every field
+  except `is_sponsored` and `sponsored_boost` remains in
+  `readonly_fields` — the admin change form can only submit the two
+  sponsorship fields. `has_add_permission`/`has_delete_permission`
+  remain `False`: the ingestion-only job-creation invariant is
+  preserved (sponsorship edits are metadata, not job creation, and no
+  content field is editable).
+- `JobAdmin.save_model` calls `cache_service.invalidate_job_caches()`
+  after commit-relevant save when either sponsorship field changed —
+  the same job-side invalidation the ingestion pipeline uses, since a
+  sponsorship edit changes `final_score` for every matched candidate.
+- `MatchScore` rows refresh on each candidate's next `compute_matches`
+  run — identical semantics to job content updates today.
+- `store_match_results` gained a REQUIRED `sponsored_job_ids`
+  parameter (no default) so no caller can silently serialize sponsored
+  jobs as organic; every cached score payload now carries
+  `is_sponsored`, and the top-50 ordering applies the cap. MatchScore
+  itself is not denormalized — `is_sponsored` is reachable via the job
+  FK and supplied to the cache by the scoring run.
+- No payment processing, billing, subscriptions, advertiser dashboard,
+  or public/API sponsorship endpoint was added — none is required by
+  the playbook gate.
+
+**Known Limitations:**
+- `seed_dev_data.py` previously wrote a synthetic `final_score =
+  base + 0.05` for every dev row; it now calls the shared
+  `sponsorship.final_score()` so non-sponsored seeds get
+  `final_score == base_score` and any future sponsored seed uses the
+  approved rule — no duplicated formula.
+- There is no matched-jobs API yet; `is_sponsored` is exposed in cache
+  payloads and via `MatchScore.job` for the future endpoint (later
+  gate).
+- Sponsorship edits do not trigger per-candidate recomputation; scores
+  refresh on the next `compute_matches` run (same as content updates).

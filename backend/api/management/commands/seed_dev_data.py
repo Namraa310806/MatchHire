@@ -23,6 +23,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from api import sponsorship
 from api.evidence import SOURCE_MANUAL, link_skill
 from api.ingestion.pipeline import process_batch
 from api.models import (
@@ -336,7 +337,13 @@ class Command(BaseCommand):
                 # Create deterministic match score based on candidate email and job title
                 # This ensures idempotency - same candidates and jobs get same scores
                 base_score = self._compute_deterministic_score(candidate, job)
-                final_score = min(base_score + Decimal("0.05"), Decimal("1.0"))  # Small boost
+                # Gate 7: final_score uses the shared sponsorship
+                # calculation — non-sponsored jobs get final == base,
+                # sponsored jobs get the approved boost. No duplicated
+                # formula here.
+                final_score = sponsorship.final_score(
+                    base_score, job.is_sponsored, job.sponsored_boost
+                )
 
                 MatchScore.objects.get_or_create(
                     candidate=candidate,

@@ -593,7 +593,13 @@ class AdminSecurityTest(TestCase):
         self.assertFalse(admin.has_delete_permission(None, source))
 
     def test_job_read_only(self):
-        """Test Job model is read-only in admin."""
+        """Test Job model admin surface (Gate 7 sponsorship exception).
+
+        Jobs still cannot be added or deleted via admin (ingestion
+        pipeline only). Change permission is allowed solely so staff
+        can edit the two sponsorship metadata fields; every content
+        field remains read-only.
+        """
         from django.contrib.admin.sites import AdminSite
 
         from .admin import JobAdmin
@@ -613,8 +619,19 @@ class AdminSecurityTest(TestCase):
         )
         admin = JobAdmin(Job, AdminSite())
         self.assertFalse(admin.has_add_permission(None))
-        self.assertFalse(admin.has_change_permission(None, job))
+        self.assertTrue(admin.has_change_permission(None, job))
         self.assertFalse(admin.has_delete_permission(None, job))
+        readonly = set(admin.readonly_fields)
+        self.assertNotIn("is_sponsored", readonly)
+        self.assertNotIn("sponsored_boost", readonly)
+        for field in (
+            "title",
+            "description",
+            "application_url",
+            "is_active",
+            "external_id",
+        ):
+            self.assertIn(field, readonly)
 
     def test_job_skill_read_only(self):
         """Test JobSkill model is read-only in admin."""

@@ -8,6 +8,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import override_settings
 
+from api import sponsorship
 from api.models import (
     ApplicationClick,
     CandidateProfile,
@@ -320,6 +321,22 @@ class TestDomainValidation:
         for match_score in MatchScore.objects.all():
             assert Decimal("0.0") <= match_score.base_score <= Decimal("1.0")
             assert Decimal("0.0") <= match_score.final_score <= Decimal("1.0")
+
+    def test_match_score_final_score_uses_shared_sponsorship_calc(self, db):
+        """Gate 7: seeded final_score must come from the shared rule.
+
+        Non-sponsored jobs: final_score == base_score (no phantom
+        boost). Sponsored jobs (if any are ever seeded): final_score ==
+        sponsorship.final_score(base, is_sponsored, sponsored_boost).
+        """
+        for match_score in MatchScore.objects.select_related("job").all():
+            job = match_score.job
+            expected = sponsorship.final_score(
+                match_score.base_score, job.is_sponsored, job.sponsored_boost
+            )
+            assert match_score.final_score == expected
+            if not job.is_sponsored:
+                assert match_score.final_score == match_score.base_score
 
     def test_candidate_job_application_click_relationships(self, db):
         """Test CandidateProfile ↔ ApplicationClick ↔ Job relationships."""

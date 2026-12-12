@@ -264,7 +264,13 @@ def cache_benchmarks() -> list[dict]:
         def populate() -> None:
             gens = cache_service.capture_match_generations(pid)
             epoch = cache_service.advance_score_epoch(pid)
-            cache_service.store_match_results(pid, gens, rows, epoch)
+            cache_service.store_match_results(
+                pid,
+                gens,
+                rows,
+                epoch,
+                sponsored_job_ids={j.id for j in fixture.jobs if j.is_sponsored},
+            )
 
         benches.append(
             Benchmark(

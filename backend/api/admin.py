@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
+from . import cache_service
 from .models import (
     ApplicationClick,
     CandidateGitHubProfile,
@@ -341,24 +342,46 @@ class JobAdmin(admin.ModelAdmin):
         "last_seen_at",
         "job_hash",
         "is_active",
-        "is_sponsored",
-        "sponsored_boost",
         "consecutive_misses",
         "created_at",
         "updated_at",
     )
+    # Gate 7: sponsorship fields are the ONLY editable Job fields —
+    # "edited via admin or internal tooling, never by end users"
+    # (playbook). Every ingestion/content field stays read-only, so the
+    # ingestion-only job-creation invariant is preserved: admin can
+    # change sponsorship metadata but can never create, delete, or
+    # alter job content.
+    _SPONSORSHIP_FIELDS = frozenset({"is_sponsored", "sponsored_boost"})
 
     def has_add_permission(self, request):
         """Prevent adding jobs (ingestion pipeline only)."""
         return False
 
     def has_change_permission(self, request, obj=None):
-        """Prevent editing jobs (ingestion pipeline only)."""
-        return False
+        """Allow change view solely for the sponsorship fields.
+
+        All other fields remain in ``readonly_fields``, so the change
+        form can only submit ``is_sponsored``/``sponsored_boost``.
+        """
+        return True
 
     def has_delete_permission(self, request, obj=None):
         """Prevent deleting jobs (ingestion pipeline only)."""
         return False
+
+    def save_model(self, request, obj, form, change):
+        """Invalidate job-derived caches when sponsorship changes.
+
+        A sponsorship edit changes ``final_score`` for every candidate
+        matched to this job, so the same job-side invalidation used by
+        the ingestion pipeline runs after the save. MatchScore rows
+        themselves refresh on each candidate's next ``compute_matches``
+        run — identical semantics to job content updates.
+        """
+        super().save_model(request, obj, form, change)
+        if change and self._SPONSORSHIP_FIELDS & set(form.changed_data):
+            cache_service.invalidate_job_caches()
 
 
 @admin.register(JobSkill)

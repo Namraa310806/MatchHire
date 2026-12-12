@@ -18,8 +18,10 @@ uniform weights, explicitly unfitted (documented limitation).
 
 Persistence: ``MatchScore`` unique (candidate, job); upsert via
 ``bulk_create(update_conflicts=True)`` inside one transaction.
-``base_score`` = ``final_score`` = total (no sponsored boost yet —
-excluded this gate). Component scores stored separately per schema.
+``base_score`` = organic total (untouched by sponsorship);
+``final_score`` = ``base_score`` + approved sponsored boost, capped
+at 1.0 (Gate 7 — see ``api.sponsorship``). Component scores stored
+separately per schema.
 
 Stale-task protection: candidate inputs (profile.updated_at,
 experience, keywords, skill names) plus the eligible job-id set are
@@ -38,7 +40,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.utils import timezone
 
-from api import cache_service
+from api import cache_service, sponsorship
 from api.matching import (
     CandidateInput,
     JobInput,
@@ -128,6 +130,8 @@ def _job_corpus_fingerprint(jobs: list[Job]) -> str:
                 str(job.experience_max_years),
                 sorted(job.domain_keywords or []),
                 _job_skill_names(job),
+                job.is_sponsored,
+                str(job.sponsored_boost),
             )
             for job in jobs
         ]
@@ -169,25 +173,39 @@ def _to_decimal(value: float) -> Decimal:
     return Decimal(str(value)).quantize(_SCORE_QUANTUM)
 
 
-def _persist_scores(profile: CandidateProfile, scored: list[ScoredJob]) -> list[MatchScore]:
+def _persist_scores(
+    profile: CandidateProfile,
+    scored: list[ScoredJob],
+    jobs_by_id: dict[int, Job],
+) -> list[MatchScore]:
     """Upsert MatchScore rows and delete rows for ineligible jobs.
 
     Caller must hold ``transaction.atomic`` and the profile row lock.
     Returns the persisted MatchScore rows (for post-commit cache
     population); their field values are the authoritative cache payload.
+
+    Gate 7: ``base_score`` and the component scores are the pure
+    organic result — sponsorship never touches them. ``final_score``
+    adds the job's sponsored boost only when the Gate-7 eligibility
+    rules pass (``api.sponsorship.final_score``).
     """
-    rows = [
-        MatchScore(
-            candidate=profile,
-            job_id=s.job_id,
-            base_score=_to_decimal(s.result.total_score),
-            final_score=_to_decimal(s.result.total_score),
-            skill_similarity=_to_decimal(s.result.skill_similarity),
-            experience_match=_to_decimal(s.result.experience_match),
-            keyword_overlap=_to_decimal(s.result.keyword_overlap),
+    rows = []
+    for s in scored:
+        job = jobs_by_id[s.job_id]
+        base = _to_decimal(s.result.total_score)
+        rows.append(
+            MatchScore(
+                candidate=profile,
+                job_id=s.job_id,
+                base_score=base,
+                final_score=sponsorship.final_score(
+                    base, job.is_sponsored, job.sponsored_boost
+                ),
+                skill_similarity=_to_decimal(s.result.skill_similarity),
+                experience_match=_to_decimal(s.result.experience_match),
+                keyword_overlap=_to_decimal(s.result.keyword_overlap),
+            )
         )
-        for s in scored
-    ]
     if rows:
         MatchScore.objects.bulk_create(
             rows,
@@ -298,7 +316,8 @@ def compute_and_persist_matches(profile_id: int) -> dict:
                 "reason": "eligible job set changed during scoring",
             }
 
-        rows = _persist_scores(profile, scored)
+        jobs_by_id = {j.id: j for j in jobs}
+        rows = _persist_scores(profile, scored, jobs_by_id)
         # Fencing token for the post-commit cache write. Advanced inside
         # the transaction while holding the profile row lock, so epoch
         # order equals commit order across overlapping runs. A Redis
@@ -316,8 +335,12 @@ def compute_and_persist_matches(profile_id: int) -> dict:
 
     # Past this point the transaction has committed. Populate the match
     # caches from the persisted rows only — never from in-memory scores.
+    # Sponsored job ids come from the locked job rows so the top-50
+    # ordering applies the Gate-7 placement cap and payloads carry
+    # ``is_sponsored``.
+    sponsored_ids = {j.id for j in jobs if j.is_sponsored}
     cache_service.store_match_results(
-        profile.id, generations, rows, score_epoch
+        profile.id, generations, rows, score_epoch, sponsored_job_ids=sponsored_ids
     )
     return outcome
 
@@ -330,13 +353,25 @@ def match_score_for(candidate_id: int, job_id: int) -> MatchScore | None:
     return result
 
 
-def top_match_scores(profile: CandidateProfile, limit: int = cache_service.TOP_MATCHES_LIMIT) -> list[MatchScore]:
+def top_match_scores(
+    profile: CandidateProfile, limit: int = cache_service.TOP_MATCHES_LIMIT
+) -> list[MatchScore]:
     """Authoritative DB fallback for the ranked top-N match list.
 
-    Ordering matches the batch scorer and the top-50 cache payload:
-    ``final_score`` descending, ties broken by ``job_id`` ascending.
+    Ordering: ``final_score`` descending, ties broken by ``job_id``
+    ascending, with the Gate-7 sponsored placement cap applied
+    (``api.sponsorship.rank_with_sponsored_cap``). ``is_sponsored`` is
+    read via ``select_related("job")`` — one join, no N+1.
     """
-    return list(
-        MatchScore.objects.filter(candidate=profile)
-        .order_by("-final_score", "job_id")[:limit]
-    )
+    scores = MatchScore.objects.filter(candidate=profile).select_related("job")
+    entries = [
+        sponsorship.RankEntry(
+            job_id=ms.job_id,
+            final_score=ms.final_score,
+            is_sponsored=ms.job.is_sponsored,
+            item=ms,
+        )
+        for ms in scores
+    ]
+    ranked = sponsorship.rank_with_sponsored_cap(entries)
+    return [e.item for e in ranked[:limit]]

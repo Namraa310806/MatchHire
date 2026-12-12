@@ -27,11 +27,28 @@ class JobWriteInvariantTest(TestCase):
         )
 
     def test_job_admin_read_only(self):
-        """Test Job admin is read-only (no add/change/delete permissions)."""
+        """Test Job admin cannot create/delete jobs (Gate 7 exception).
+
+        Add and delete remain denied (ingestion pipeline only). Change
+        permission is allowed solely for the two sponsorship metadata
+        fields approved in Phase 4 Gate 7; every content field stays
+        read-only, so no job content can be edited outside ingestion.
+        """
         admin = JobAdmin(Job, AdminSite())
         self.assertFalse(admin.has_add_permission(None))
-        self.assertFalse(admin.has_change_permission(None))
+        self.assertTrue(admin.has_change_permission(None))
         self.assertFalse(admin.has_delete_permission(None))
+        readonly = set(admin.readonly_fields)
+        for field in (
+            "title",
+            "description",
+            "application_url",
+            "is_active",
+            "external_id",
+        ):
+            self.assertIn(field, readonly)
+        self.assertNotIn("is_sponsored", readonly)
+        self.assertNotIn("sponsored_boost", readonly)
 
     def test_company_admin_read_only(self):
         """Test Company admin is read-only (no add/change/delete permissions)."""

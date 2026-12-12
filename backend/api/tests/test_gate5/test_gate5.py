@@ -49,10 +49,10 @@ class CacheServiceKeyTests(SimpleTestCase):
     def test_different_users_produce_different_keys(self):
         cache_service.store_match_results(1, cache_service.MatchGenerations(0, 0), [
             _fake_score(1, 5)
-        ], score_epoch=0)
+        ], score_epoch=0, sponsored_job_ids=set())
         cache_service.store_match_results(2, cache_service.MatchGenerations(0, 0), [
             _fake_score(2, 5)
-        ], score_epoch=0)
+        ], score_epoch=0, sponsored_job_ids=set())
         self.assertEqual(cache_service.get_match_score(1, 5)["job_id"], 5)
         self.assertEqual(cache_service.get_match_score(2, 5)["job_id"], 5)
         # Distinct namespaces: deleting one user's view cannot leak.
@@ -101,7 +101,7 @@ class CacheServiceKeyTests(SimpleTestCase):
             mock_cache.get.return_value = None
             cache_service.store_match_results(
                 1, cache_service.MatchGenerations(0, 0), [_fake_score(1, 5)],
-                score_epoch=0,
+                score_epoch=0, sponsored_job_ids=set(),
             )
             ttls = {call.kwargs.get("timeout") for call in mock_cache.set.call_args_list}
             self.assertEqual(ttls, {cache_service.MATCH_ENTRY_TTL, cache_service.TOP50_TTL})
@@ -114,7 +114,8 @@ class MatchCacheRoundTripTests(SimpleTestCase):
     def test_score_roundtrip_matches_persisted_values(self):
         score = _fake_score(3, 9, "0.8234")
         cache_service.store_match_results(
-            3, cache_service.MatchGenerations(0, 0), [score], score_epoch=0
+            3, cache_service.MatchGenerations(0, 0), [score], score_epoch=0,
+            sponsored_job_ids=set(),
         )
         data = cache_service.get_match_score(3, 9)
         self.assertIsNotNone(data)
@@ -130,7 +131,8 @@ class MatchCacheRoundTripTests(SimpleTestCase):
             _fake_score(1, 3, "0.9000"),  # tie -> job_id asc
         ]
         cache_service.store_match_results(
-            1, cache_service.MatchGenerations(0, 0), scores, score_epoch=0
+            1, cache_service.MatchGenerations(0, 0), scores, score_epoch=0,
+            sponsored_job_ids=set(),
         )
         items = cache_service.get_top50_matches(1)
         assert items is not None
@@ -152,7 +154,7 @@ class MatchCacheRoundTripTests(SimpleTestCase):
     def test_generation_invalidation_makes_payload_miss(self):
         cache_service.store_match_results(
             1, cache_service.MatchGenerations(0, 0), [_fake_score(1, 5)],
-            score_epoch=0,
+            score_epoch=0, sponsored_job_ids=set(),
         )
         self.assertIsNotNone(cache_service.get_match_score(1, 5))
         cache_service.invalidate_candidate_matches(1)
@@ -161,18 +163,18 @@ class MatchCacheRoundTripTests(SimpleTestCase):
         # Other candidates unaffected.
         cache_service.store_match_results(
             2, cache_service.MatchGenerations(0, 0), [_fake_score(2, 5)],
-            score_epoch=0,
+            score_epoch=0, sponsored_job_ids=set(),
         )
         self.assertIsNotNone(cache_service.get_match_score(2, 5))
 
     def test_job_generation_invalidation_makes_all_match_payloads_miss(self):
         cache_service.store_match_results(
             1, cache_service.MatchGenerations(0, 0), [_fake_score(1, 5)],
-            score_epoch=0,
+            score_epoch=0, sponsored_job_ids=set(),
         )
         cache_service.store_match_results(
             2, cache_service.MatchGenerations(0, 0), [_fake_score(2, 5)],
-            score_epoch=0,
+            score_epoch=0, sponsored_job_ids=set(),
         )
         cache_service.invalidate_job_caches()
         self.assertIsNone(cache_service.get_match_score(1, 5))
@@ -184,13 +186,15 @@ class MatchCacheRoundTripTests(SimpleTestCase):
         old = cache_service.capture_match_generations(1)
         cache_service.invalidate_candidate_matches(1)  # mutation commits
         cache_service.store_match_results(
-            1, old, [_fake_score(1, 5)], score_epoch=0
+            1, old, [_fake_score(1, 5)], score_epoch=0,
+            sponsored_job_ids=set(),
         )
         self.assertIsNone(cache_service.get_match_score(1, 5))
         # A fill that captured AFTER invalidation serves normally.
         new = cache_service.capture_match_generations(1)
         cache_service.store_match_results(
-            1, new, [_fake_score(1, 5)], score_epoch=0
+            1, new, [_fake_score(1, 5)], score_epoch=0,
+            sponsored_job_ids=set(),
         )
         self.assertIsNotNone(cache_service.get_match_score(1, 5))
 
@@ -209,10 +213,12 @@ class MatchCacheRoundTripTests(SimpleTestCase):
 
         # Newer run populates first, then the older run's delayed write.
         cache_service.store_match_results(
-            1, gens, [_fake_score(1, 5, "0.9000")], score_epoch=epoch_b
+            1, gens, [_fake_score(1, 5, "0.9000")], score_epoch=epoch_b,
+            sponsored_job_ids=set(),
         )
         cache_service.store_match_results(
-            1, gens, [_fake_score(1, 5, "0.1000")], score_epoch=epoch_a
+            1, gens, [_fake_score(1, 5, "0.1000")], score_epoch=epoch_a,
+            sponsored_job_ids=set(),
         )
         data = cache_service.get_match_score(1, 5)
         assert data is not None
@@ -220,10 +226,12 @@ class MatchCacheRoundTripTests(SimpleTestCase):
 
         # Reverse write order: old write lands first, still fenced.
         cache_service.store_match_results(
-            1, gens, [_fake_score(1, 5, "0.1000")], score_epoch=epoch_a
+            1, gens, [_fake_score(1, 5, "0.1000")], score_epoch=epoch_a,
+            sponsored_job_ids=set(),
         )
         cache_service.store_match_results(
-            1, gens, [_fake_score(1, 5, "0.9000")], score_epoch=epoch_b
+            1, gens, [_fake_score(1, 5, "0.9000")], score_epoch=epoch_b,
+            sponsored_job_ids=set(),
         )
         data = cache_service.get_match_score(1, 5)
         assert data is not None
@@ -259,7 +267,7 @@ class CacheFailureTests(SimpleTestCase):
             # store_match_results swallows per-key write failures
             cache_service.store_match_results(
                 1, cache_service.MatchGenerations(0, 0), [_fake_score(1, 5)],
-                score_epoch=0,
+                score_epoch=0, sponsored_job_ids=set(),
             )
             self.assertFalse(
                 cache_service.set_jobs_list(
@@ -401,7 +409,7 @@ class MatchCacheIntegrationTests(Gate4Base):
 
         real_store = cache_service.store_match_results
 
-        def spy(candidate_id, generations, scores, score_epoch):
+        def spy(candidate_id, generations, scores, score_epoch, sponsored_job_ids):
             # At cache-write time the MatchScore rows must already exist.
             seen["rows_at_write"] = MatchScore.objects.filter(
                 candidate_id=candidate_id
@@ -409,7 +417,7 @@ class MatchCacheIntegrationTests(Gate4Base):
             seen["scores_arg"] = len(scores)
             seen["epoch"] = score_epoch
             return real_store(
-                candidate_id, generations, scores, score_epoch
+                candidate_id, generations, scores, score_epoch, sponsored_job_ids
             )
 
         with patch("api.cache_service.store_match_results", side_effect=spy):
@@ -472,7 +480,8 @@ class MatchCacheIntegrationTests(Gate4Base):
         stale_gens = cache_service.MatchGenerations(candidate=0, jobs=0)
         invalidate_matching_caches(self.profile.id)
         cache_service.store_match_results(
-            self.profile.id, stale_gens, [row], score_epoch=0
+            self.profile.id, stale_gens, [row], score_epoch=0,
+            sponsored_job_ids=set(),
         )
         self.assertIsNone(cache_service.get_match_score(self.profile.id, job.id))
 

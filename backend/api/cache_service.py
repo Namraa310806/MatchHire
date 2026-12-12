@@ -54,7 +54,7 @@ Scores are stored as decimal strings to preserve MatchScore precision.
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,6 +62,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from api.models import MatchScore
+from api.sponsorship import RankEntry, rank_with_sponsored_cap
 
 logger = logging.getLogger(__name__)
 
@@ -247,10 +248,15 @@ def _write_payload(key: str, payload: Mapping[str, Any], ttl: int) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _score_payload(score: MatchScore) -> dict[str, Any]:
-    """Serialize one persisted MatchScore (decimal-exact strings)."""
+def _score_payload(score: MatchScore, *, is_sponsored: bool = False) -> dict[str, Any]:
+    """Serialize one persisted MatchScore (decimal-exact strings).
+
+    ``is_sponsored`` comes from the caller's job-side knowledge —
+    MatchScore rows do not denormalize it (it lives on ``Job``).
+    """
     return {
         "job_id": score.job_id,
+        "is_sponsored": is_sponsored,
         "base_score": str(score.base_score),
         "final_score": str(score.final_score),
         "skill_similarity": (
@@ -274,6 +280,7 @@ def store_match_results(
     generations: MatchGenerations,
     scores: Sequence[MatchScore],
     score_epoch: int,
+    sponsored_job_ids: Collection[int],
 ) -> None:
     """Populate individual + top-50 match caches after DB commit.
 
@@ -285,6 +292,13 @@ def store_match_results(
     committed (higher epoch) or an invalidation landed, this write is
     skipped entirely so it cannot clobber newer payloads. ``scores``
     are the persisted MatchScore rows; values are never recomputed here.
+
+    ``sponsored_job_ids`` is REQUIRED (Gate 7): the set of job ids that
+    are sponsored, used both for the ``is_sponsored`` payload flag and
+    for the sponsored placement cap on the top-50 ordering. It is a
+    required parameter — never derived here — so callers cannot
+    silently mislabel sponsored jobs as organic. Pass an empty set when
+    no scored job is sponsored.
     Failures are logged and swallowed — a cache outage must not fail a
     successful scoring run.
     """
@@ -296,25 +310,37 @@ def store_match_results(
         return
     gen = {"c": generations.candidate, "j": generations.jobs, "e": score_epoch}
     computed_at = timezone.now().isoformat()
+    sponsored = frozenset(sponsored_job_ids)
 
+    entries = []
     for score in scores:
+        data = _score_payload(score, is_sponsored=score.job_id in sponsored)
         payload = {
             "v": _PAYLOAD_VERSION,
             "gen": gen,
-            "data": _score_payload(score),
+            "data": data,
         }
         _write_payload(
             _match_score_key(candidate_id, score.job_id), payload, MATCH_ENTRY_TTL
         )
+        entries.append(
+            RankEntry(
+                job_id=score.job_id,
+                final_score=score.final_score,
+                is_sponsored=score.job_id in sponsored,
+                item=data,
+            )
+        )
 
-    top = sorted(scores, key=lambda s: (-s.final_score, s.job_id))[
-        :TOP_MATCHES_LIMIT
-    ]
+    # Gate 7: the top-50 order applies the sponsored placement cap on
+    # top of the (-final_score, job_id) ordering — same rule as the DB
+    # fallback in matching_service.top_match_scores.
+    top = rank_with_sponsored_cap(entries)[:TOP_MATCHES_LIMIT]
     top_payload = {
         "v": _PAYLOAD_VERSION,
         "gen": gen,
         "data": {
-            "items": [_score_payload(s) for s in top],
+            "items": [e.item for e in top],
             "computed_at": computed_at,
         },
     }
