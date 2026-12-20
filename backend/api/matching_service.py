@@ -408,9 +408,15 @@ def compute_and_persist_matches(profile_id: int) -> dict:
 
 
 def match_score_for(candidate_id: int, job_id: int) -> MatchScore | None:
-    """Authoritative DB fallback for one persisted match score."""
+    """Authoritative DB fallback for one persisted match score.
+
+    Inactive jobs are never eligible matches: a MatchScore row for a
+    deactivated job may still exist until the next scoring run deletes
+    it, so the fallback filters on ``job__is_active`` rather than
+    relying on row deletion.
+    """
     result: MatchScore | None = MatchScore.objects.filter(
-        candidate_id=candidate_id, job_id=job_id
+        candidate_id=candidate_id, job_id=job_id, job__is_active=True
     ).first()
     return result
 
@@ -425,7 +431,9 @@ def top_match_scores(
     (``api.sponsorship.rank_with_sponsored_cap``). ``is_sponsored`` is
     read via ``select_related("job")`` — one join, no N+1.
     """
-    scores = MatchScore.objects.filter(candidate=profile).select_related("job")
+    scores = MatchScore.objects.filter(
+        candidate=profile, job__is_active=True
+    ).select_related("job")
     entries = [
         sponsorship.RankEntry(
             job_id=ms.job_id,

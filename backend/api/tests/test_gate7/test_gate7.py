@@ -400,12 +400,38 @@ class TestEqualScoreSponsoredOrganic(Gate7Base):
 
 
 class TestSponsorshipAdminSurface(TestCase):
+    def _request(self, has_perm: bool) -> SimpleNamespace:
+        user = Mock()
+        user.has_perm.return_value = has_perm
+        return SimpleNamespace(user=user)
+
     def test_admin_cannot_create_or_delete_jobs(self):
         ma = JobAdmin(Job, django_admin.site)
-        request = SimpleNamespace(user=SimpleNamespace(is_staff=True))
+        request = self._request(has_perm=True)
         self.assertFalse(ma.has_add_permission(request))
         self.assertFalse(ma.has_delete_permission(request))
+
+    def test_change_permission_requires_change_job_perm(self):
+        ma = JobAdmin(Job, django_admin.site)
+        # Staff without api.change_job is denied.
+        denied = self._request(has_perm=False)
+        self.assertFalse(ma.has_change_permission(denied))
+        # Staff with api.change_job is allowed.
+        allowed = self._request(has_perm=True)
+        self.assertTrue(ma.has_change_permission(allowed))
+        allowed.user.has_perm.assert_called_with("api.change_job")
+
+    def test_superuser_passes_via_django_permission_model(self):
+        # Django's ModelBackend returns True for has_perm on superusers;
+        # the admin delegates to user.has_perm, so a superuser (whose
+        # has_perm returns True) is allowed while add/delete stay denied.
+        ma = JobAdmin(Job, django_admin.site)
+        superuser = Mock()
+        superuser.has_perm.return_value = True
+        request = SimpleNamespace(user=superuser)
         self.assertTrue(ma.has_change_permission(request))
+        self.assertFalse(ma.has_add_permission(request))
+        self.assertFalse(ma.has_delete_permission(request))
 
     def test_only_sponsorship_fields_editable(self):
         ma = JobAdmin(Job, django_admin.site)

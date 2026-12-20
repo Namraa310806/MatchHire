@@ -13,6 +13,7 @@ Usage:
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from api import cache_service
 from api.extraction import extract_skills, get_skills_dictionary
 from api.models import Job, JobSkill, Skill
 
@@ -82,15 +83,24 @@ class Command(BaseCommand):
             "unchanged": 0,
             "errors": 0,
         }
+        committed_changes = False
 
         for job in jobs:
             try:
-                self._process_job(job, dry_run, stats)
+                if self._process_job(job, dry_run, stats):
+                    committed_changes = True
             except Exception as e:
                 stats["errors"] += 1
                 self.stdout.write(
                     self.style.ERROR(f"  Error processing job {job.id}: {e}")
                 )
+
+        # JobSkill rows feed matching. Bump the job cache generation once
+        # after all per-job transactions so no committed retag leaves
+        # stale match caches behind. Dry-run and unchanged jobs never
+        # reach this point.
+        if committed_changes:
+            cache_service.invalidate_job_caches()
 
         # Report summary
         self.stdout.write("")
@@ -113,13 +123,16 @@ class Command(BaseCommand):
             self.stdout.write("")
             self.stdout.write(self.style.SUCCESS("Changes applied successfully"))
 
-    def _process_job(self, job: Job, dry_run: bool, stats: dict) -> None:
+    def _process_job(self, job: Job, dry_run: bool, stats: dict) -> bool:
         """Process a single job for retagging.
 
         Args:
             job: The Job instance
             dry_run: If True, skip actual database writes
             stats: Statistics dictionary to update
+
+        Returns:
+            True if skill changes were committed for this job.
         """
         stats["jobs_inspected"] += 1
 
@@ -140,7 +153,7 @@ class Command(BaseCommand):
 
         if not to_add and not to_remove:
             stats["unchanged"] += 1
-            return
+            return False
 
         # Report changes
         self.stdout.write(f"Job {job.id}: {job.title[:50]}...")
@@ -152,22 +165,26 @@ class Command(BaseCommand):
             stats["removals"] += len(to_remove)
 
         # Apply changes if not dry-run
-        if not dry_run:
-            with transaction.atomic():
-                # Remove old skills
-                if to_remove:
-                    JobSkill.objects.filter(
-                        job=job, skill__name__in=to_remove
-                    ).delete()
+        if dry_run:
+            return False
 
-                # Add new skills
-                if to_add:
-                    # Get skill objects from database
-                    skill_objects = Skill.objects.filter(name__in=to_add)
-                    job_skills = [
-                        JobSkill(job=job, skill=skill, is_required=True)
-                        for skill in skill_objects
-                    ]
-                    JobSkill.objects.bulk_create(job_skills)
+        with transaction.atomic():
+            # Remove old skills
+            if to_remove:
+                JobSkill.objects.filter(
+                    job=job, skill__name__in=to_remove
+                ).delete()
 
-                self.stdout.write(self.style.SUCCESS("  Updated"))
+            # Add new skills
+            if to_add:
+                # Get skill objects from database
+                skill_objects = Skill.objects.filter(name__in=to_add)
+                job_skills = [
+                    JobSkill(job=job, skill=skill, is_required=True)
+                    for skill in skill_objects
+                ]
+                JobSkill.objects.bulk_create(job_skills)
+
+            self.stdout.write(self.style.SUCCESS("  Updated"))
+
+        return True

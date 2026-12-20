@@ -36,8 +36,16 @@ class JobWriteInvariantTest(TestCase):
         """
         admin = JobAdmin(Job, AdminSite())
         self.assertFalse(admin.has_add_permission(None))
-        self.assertTrue(admin.has_change_permission(None))
-        self.assertFalse(admin.has_delete_permission(None))
+        # Change permission now requires the api.change_job model
+        # permission (Phase 4.1 F3); simulate an authorized user.
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        user = Mock()
+        user.has_perm.return_value = True
+        request = SimpleNamespace(user=user)
+        self.assertTrue(admin.has_change_permission(request))
+        self.assertFalse(admin.has_delete_permission(request))
         readonly = set(admin.readonly_fields)
         for field in (
             "title",

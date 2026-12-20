@@ -2414,3 +2414,101 @@ is deferred to the integration/eval gates.
 - `eval.runner` gained `eligible_jobs_for`/`evaluate_results` helpers
   (behavior-preserving refactor); `eval/embedding_runner.py` is the
   experiment entry point; `bench/embeddings.py` is the perf suite.
+
+---
+
+## Phase 4.1: Post-Audit Hardening and Audit Remediation
+
+**Status:** Implemented (audit findings F2–F6); F1 trigger design proposed, pending approval
+
+### Premium/Priority Matching Path — Deferred
+
+**Decision:** The playbook's "Premium users use a priority path" matching
+requirement is deferred until Subscription and monetization are
+implemented (post-MVP). No priority queue, tiered worker, or paid-tier
+matching behavior exists or is implied by Phase 4/4.1 code.
+
+**Rationale:** There is no Subscription model, billing, or entitlement
+system yet; building a priority path now would be dead code against an
+undefined contract. When monetization lands, the priority mechanism
+should be designed against the then-current Celery topology (likely a
+dedicated queue or worker priority, decided at that time).
+
+### Benchmark Documentation — PERFORMANCE_NOTES.md Accepted
+
+**Decision:** `docs/PERFORMANCE_NOTES.md` is the accepted benchmark
+record for Phase 4. The playbook's proposed `docs/BENCHMARKS.md` was not
+created separately; PERFORMANCE_NOTES.md already carries the measured
+batch/cache/persistence/embedding numbers with methodology and
+caveats.
+
+**Rationale:** One canonical performance document avoids drift between
+two files recording the same measurements. Future benchmark work
+(Gate-6-style suites, Phase 5 feed latency) extends
+PERFORMANCE_NOTES.md rather than reviving BENCHMARKS.md.
+
+### Golden Evaluation Label Review Status
+
+**Decision:** Golden-set labels in `backend/eval/` remain
+machine-generated from the documented rubric. They have NOT been
+independently human-reviewed. EVAL.md metrics (P@5 0.92, P@10 0.86,
+nDCG@10 0.9498, MRR 1.0) measure agreement with the rubric, not
+real-world matching quality.
+
+**Rationale:** Human review requires domain reviewers and is scheduled
+as a follow-up before any quality claim is made externally. Label
+edits are forbidden without a new decision record because the eval
+harness's value depends on label stability.
+
+### F1 Matching Trigger Architecture — Proposed (pending approval)
+
+**Status:** Proposal only — NOT implemented in Phase 4.1.
+
+**Problem:** Nothing enqueues `compute_matches`; MatchScore rows are
+only produced by manual dispatch.
+
+**Proposed design:**
+
+1. **Job-ingestion trigger.** After `bulk_upsert_jobs` commits inside
+   `ingest_source_task` (and equivalently after the locked
+   `ingest_jobs` command path), enqueue a new
+   `recompute_affected_matches` task on `match_queue` carrying the set
+   of candidate ids is NOT knowable at ingestion time — instead the
+   task recomputes candidates whose cached/last-known top-50 could be
+   affected. v0 simplification: a periodic Beat sweep
+   (`recompute_all_matches`, e.g. every N minutes, chunked by
+   candidate id ranges with the existing per-candidate profile lock)
+   plus an on-ingestion "dirty" marker.
+2. **Dirty-marker approach (preferred v0):** ingestion sets
+   `match:dirty` (Redis set or DB flag) when it creates/updates jobs;
+   a Beat task drains the marker and dispatches `compute_matches` per
+   candidate in bounded batches. This avoids fan-out to every
+   candidate on every ingestion and coalesces bursts.
+3. **Profile-change trigger.** Resume/GSS evidence writes
+   (`link_skill`, profile field updates) already invalidate
+   `match:cgen`; extend those same service-layer points to enqueue
+   `compute_matches(candidate_id)` post-commit. Admin paths now
+   invalidate generations (Phase 4.1) — they should also enqueue, or
+   rely on the sweep.
+4. **Transaction/commit safety:** dispatch only after the writing
+   transaction commits (`transaction.on_commit`), matching the
+   existing post-commit fenced cache-write pattern.
+5. **Duplicate suppression:** `compute_matches` already serializes
+   per candidate via the profile row lock and re-checks the input
+   fingerprint inside the lock; duplicate enqueues degrade to no-op
+   recomputes. A per-candidate debounce key (short TTL) can cheaply
+   collapse bursts.
+6. **Stale-task safety:** unchanged — fingerprint + score epoch +
+   matcher identity fencing already prevents obsolete runs from
+   publishing stale scores; trigger work must not bypass
+   `compute_and_persist_matches`.
+7. **Reconciliation:** the periodic sweep doubles as reconciliation
+   for missed triggers (Redis loss, task drops), bounding staleness
+   to the sweep interval.
+8. **Failures/retries:** reuse Celery retry semantics; dirty markers
+   persist until drained so failed dispatches are retried by the next
+   sweep.
+
+**Open questions for approval:** sweep interval; whether ingestion
+should enqueue per-candidate immediately for small candidate counts;
+whether admin mutations enqueue or rely on the sweep.

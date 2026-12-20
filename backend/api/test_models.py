@@ -619,8 +619,16 @@ class AdminSecurityTest(TestCase):
         )
         admin = JobAdmin(Job, AdminSite())
         self.assertFalse(admin.has_add_permission(None))
-        self.assertTrue(admin.has_change_permission(None, job))
-        self.assertFalse(admin.has_delete_permission(None, job))
+        # Change permission requires the api.change_job model perm;
+        # simulate an authorized user (superuser/staff with the perm).
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        user = Mock()
+        user.has_perm.return_value = True
+        request = SimpleNamespace(user=user)
+        self.assertTrue(admin.has_change_permission(request, job))
+        self.assertFalse(admin.has_delete_permission(request, job))
         readonly = set(admin.readonly_fields)
         self.assertNotIn("is_sponsored", readonly)
         self.assertNotIn("sponsored_boost", readonly)

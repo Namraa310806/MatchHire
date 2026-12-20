@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.contrib.auth import get_permission_codename
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
 from . import cache_service
@@ -70,6 +71,24 @@ class CandidateProfileAdmin(admin.ModelAdmin):
     search_fields = ("user__email", "location")
     readonly_fields = ("created_at", "updated_at")
 
+    # Fields the matching engine reads from the profile (see
+    # api.matching_service.candidate_input_for). Edits to any other
+    # field cannot change match scores, so they do not invalidate.
+    _MATCHING_INPUT_FIELDS = frozenset(
+        {"extracted_domain_keywords", "total_experience_years"}
+    )
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change and self._MATCHING_INPUT_FIELDS & set(
+            getattr(form, "changed_data", ())
+        ):
+            cache_service.invalidate_candidate_matches(obj.pk)
+
+    def delete_model(self, request, obj):
+        cache_service.invalidate_candidate_matches(obj.pk)
+        super().delete_model(request, obj)
+
 
 @admin.register(Skill)
 class SkillAdmin(admin.ModelAdmin):
@@ -95,11 +114,27 @@ class SkillAdmin(admin.ModelAdmin):
 
 @admin.register(CandidateSkill)
 class CandidateSkillAdmin(admin.ModelAdmin):
-    """Admin interface for CandidateSkill model."""
+    """Admin interface for CandidateSkill model (read-only).
+
+    CandidateSkill rows must always have corresponding
+    CandidateSkillEvidence (the evidence invariant enforced by
+    ``api.evidence.link_skill``). Admin add/change/delete cannot
+    maintain that invariant, so all mutations are denied here and
+    skills must be managed through the evidence service layer.
+    """
 
     list_display = ("candidate", "skill", "proficiency", "created_at")
     list_filter = ("proficiency", "created_at")
     search_fields = ("candidate__user__email", "skill__name")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(CandidateSkillEvidence)
@@ -176,6 +211,18 @@ class WorkExperienceAdmin(admin.ModelAdmin):
     list_filter = ("start_date", "end_date", "created_at")
     search_fields = ("candidate__user__email", "company_name", "role")
     readonly_fields = ("created_at", "updated_at")
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        # The matcher does not read WorkExperience rows directly (it
+        # uses CandidateProfile.total_experience_years), but experience
+        # edits are candidate-evidence changes: invalidate so caches
+        # can never serve scores computed against a stale profile.
+        cache_service.invalidate_candidate_matches(obj.candidate_id)
+
+    def delete_model(self, request, obj):
+        cache_service.invalidate_candidate_matches(obj.candidate_id)
+        super().delete_model(request, obj)
 
 
 @admin.register(Company)
@@ -361,10 +408,15 @@ class JobAdmin(admin.ModelAdmin):
     def has_change_permission(self, request, obj=None):
         """Allow change view solely for the sponsorship fields.
 
-        All other fields remain in ``readonly_fields``, so the change
-        form can only submit ``is_sponsored``/``sponsored_boost``.
+        Requires the standard ``api.change_job`` model permission —
+        staff status alone does not grant it (superusers pass via
+        Django's permission model). All other fields remain in
+        ``readonly_fields``, so the change form can only submit
+        ``is_sponsored``/``sponsored_boost``.
         """
-        return True
+        opts = self.opts
+        codename = get_permission_codename("change", opts)
+        return request.user.has_perm(f"{opts.app_label}.{codename}")
 
     def has_delete_permission(self, request, obj=None):
         """Prevent deleting jobs (ingestion pipeline only)."""

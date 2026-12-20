@@ -1,10 +1,13 @@
 """Django management command for job ingestion with dry-run support."""
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
+from redis import Redis
 
+from api.ingestion import scraper_registry
 from api.ingestion.pipeline import process_batch
-from api.ingestion.scraper_registry import load_scraper
 from api.models import IngestionSource, Job
+from api.tasks import SourceLockError, acquire_source_lock, release_source_lock
 
 
 class Command(BaseCommand):
@@ -58,13 +61,47 @@ class Command(BaseCommand):
 
         # Load the scraper
         try:
-            scraper = load_scraper(source.scraper_class)
+            scraper = scraper_registry.load_scraper(source.scraper_class)
         except ValueError as e:
             self.stderr.write(self.style.ERROR(f"Failed to load scraper: {e}"))
             return
 
         self.stdout.write("Scraper loaded successfully")
 
+        # Acquire the same distributed source lock used by the Celery
+        # ingestion task so manual and scheduled ingestion of the same
+        # source cannot run concurrently. Dry-run performs no writes
+        # and does not need the lock.
+        lock_token = None
+        redis_client = None
+        if not dry_run:
+            redis_url = getattr(settings, "REDIS_LOCK_URL", settings.CELERY_BROKER_URL)
+            redis_client = Redis.from_url(redis_url)
+            try:
+                lock_token = acquire_source_lock(source.id, redis_client)
+            except SourceLockError as e:
+                self.stderr.write(
+                    self.style.ERROR(f"Could not acquire ingestion lock: {e}")
+                )
+                return
+            if not lock_token:
+                self.stderr.write(
+                    self.style.ERROR(
+                        f"Source '{source_name}' is already being ingested; "
+                        "try again later"
+                    )
+                )
+                return
+            self.stdout.write("Acquired ingestion lock for source")
+
+        try:
+            self._run_ingestion(source, scraper, dry_run)
+        finally:
+            if lock_token:
+                release_source_lock(source.id, redis_client, lock_token)
+
+    def _run_ingestion(self, source, scraper, dry_run: bool) -> None:
+        """Fetch and process jobs for a validated source."""
         # Fetch jobs from the source
         self.stdout.write("Fetching jobs from source...")
         try:
