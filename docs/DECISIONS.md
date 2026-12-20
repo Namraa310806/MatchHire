@@ -2353,3 +2353,64 @@ is deferred to the integration/eval gates.
   gate).
 - Sponsorship edits do not trigger per-candidate recomputation; scores
   refresh on the next `compute_matches` run (same as content updates).
+
+---
+
+## Phase 4 Gate 8: Embedding Matcher v1 Experiment
+
+**Status:** Implemented as experiment; decision = DO NOT SHIP (retain TF-IDF)
+
+**Final Decision:**
+- Implemented `api/matching/embeddings/` as an isolated, opt-in
+  experiment: `sentence-transformers/all-MiniLM-L6-v2` on CPU (dim 384),
+  mean-pooled per canonical skill, L2-normalized, cosine similarity,
+  clamped to [0,1]. Same 0.50/0.30/0.20 formula — only the
+  `skill_similarity` signal changes (`match_v1`/`score_batch_v1`).
+- Feature flag `MATCHER_SKILL_SIGNAL` (env, default `"tfidf"`) selects
+  the skill signal in `matching_service.score_candidate_for_jobs`;
+  `MATCHER_EMBEDDING_MODEL` overrides the model name. Invalid values
+  raise `ImproperlyConfigured` at settings load. The embedding model
+  loads lazily — torch/sentence-transformers are imported and weights
+  fetched only when the flag selects `"embedding"`.
+- **The TF-IDF matcher remains the production/default matcher.** No
+  change to the v0 formula, weights, organic scoring, sponsorship, or
+  cache semantics. Default path verified to import no embedding
+  dependencies.
+- **Playbook descope (approved):** the playbook's "store job embeddings
+  at ingestion, versioned by model name; compute user embeddings on
+  profile change" was NOT implemented — gate constraints forbid
+  persisting vectors, migrations, and ingestion/Celery changes.
+  `SkillEmbeddingIndex.fit()` is the in-memory per-run analogue.
+- **Measured outcome (golden set, identical pairs/labels):**
+  P@5 0.92→0.86, P@10 0.86→0.80, nDCG@10 0.9498→0.9093, MRR 1.0→1.0 —
+  embeddings are worse on every quality metric, at ~7x scoring cost,
+  ~0.5 GB RSS per model-loading process, and ~745 MB of new
+  dependencies. See `docs/EMBEDDING_EXPERIMENT.md` for full results,
+  per-candidate analysis, and benchmark numbers.
+- v1 retained behind the disabled-by-default flag and in the
+  eval/bench harness only. Any future migration requires persisted
+  versioned embeddings, human-labeled re-evaluation, and a new
+  decision.
+
+**Alternatives Considered:**
+- Paid/hosted embedding API: rejected (mandatory paid dependency,
+  network calls, candidate-data egress).
+- Deterministic offline embedder only: rejected for the experiment
+  (playbook specifies the real model); retained as the test fake.
+- Max-pool / per-skill-max similarity instead of mean-pool: noted as
+  the most promising v1 variant (mean-pooling diluted rare
+  discriminative skills, e.g. c04_vlsi_embedded) but NOT implemented —
+  out of scope for this gate; requires its own evaluation.
+- Hybrid TF-IDF+embedding score: not evaluated; would need weight
+  tuning against the golden set (risk of overfitting rubric labels).
+
+**Consequences:**
+- New runtime deps: sentence-transformers, torch (CPU), transformers,
+  scikit-learn, scipy (~745 MB site-packages). Only loaded on the
+  opt-in path.
+- New env vars documented in `.env.example`.
+- `compute_and_persist_matches` outcome dict gains `skill_signal` and,
+  on the embedding path, `embedding_model`/`embedding_dimension`.
+- `eval.runner` gained `eligible_jobs_for`/`evaluate_results` helpers
+  (behavior-preserving refactor); `eval/embedding_runner.py` is the
+  experiment entry point; `bench/embeddings.py` is the perf suite.

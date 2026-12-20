@@ -23,6 +23,12 @@ Persistence: ``MatchScore`` unique (candidate, job); upsert via
 at 1.0 (Gate 7 — see ``api.sponsorship``). Component scores stored
 separately per schema.
 
+Skill signal (Gate 8 experiment): ``MATCHER_SKILL_SIGNAL`` selects the
+skill-similarity implementation — ``"tfidf"`` (default, v0) or
+``"embedding"`` (v1, mean-pooled sentence embeddings computed in memory
+per run; nothing persisted). Only the skill signal changes; formula,
+persistence, caching, and sponsorship are identical.
+
 Stale-task protection: candidate inputs (profile.updated_at,
 experience, keywords, skill names) plus the eligible job-id set are
 fingerprinted before scoring and re-verified inside the same
@@ -140,7 +146,12 @@ def _job_corpus_fingerprint(jobs: list[Job]) -> str:
 
 
 def _input_fingerprint(profile: CandidateProfile, jobs: list[Job]) -> str:
-    """Hash of every input that can change a score for this run."""
+    """Hash of every input that can change a score for this run.
+
+    Includes the matcher identity (skill signal + embedding model) so a
+    configuration change is detected as input drift, not silently
+    accepted.
+    """
     payload = repr(
         (
             str(profile.updated_at),
@@ -148,6 +159,7 @@ def _input_fingerprint(profile: CandidateProfile, jobs: list[Job]) -> str:
             sorted(profile.extracted_domain_keywords or []),
             _candidate_skill_names(profile),
             _job_corpus_fingerprint(jobs),
+            cache_service.matcher_identity(),
         )
     )
     return hashlib.sha256(payload.encode()).hexdigest()
@@ -156,17 +168,68 @@ def _input_fingerprint(profile: CandidateProfile, jobs: list[Job]) -> str:
 def score_candidate_for_jobs(
     profile: CandidateProfile,
     jobs: list[Job] | None = None,
-) -> tuple[TfidfVectorizer, list[ScoredJob]]:
+):
     """Score one candidate against eligible jobs (compute only, no writes).
 
-    Returns the shared vectorizer (for inspection/tests) and the
-    deterministically ordered results.
+    Returns ``(scoring_context, scored)``: the context is the fitted
+    ``TfidfVectorizer`` on the default path, or a fitted
+    ``SkillEmbeddingIndex`` when ``MATCHER_SKILL_SIGNAL == "embedding"``
+    (Gate-8 experiment — embeddings are computed in memory per run;
+    nothing is persisted). ``scored`` is the deterministically ordered
+    ``ScoredJob`` list either way.
     """
+    from django.conf import settings
+
     jobs = eligible_jobs() if jobs is None else jobs
-    vectorizer = fit_corpus_vectorizer(jobs)
     candidate = candidate_input_for(profile)
     pairs = [(job.id, job_input_for(job)) for job in jobs]
+
+    if getattr(settings, "MATCHER_SKILL_SIGNAL", "tfidf") == "embedding":
+        # Lazy imports: torch/sentence-transformers load only on this
+        # opt-in experimental path, never on the default TF-IDF path.
+        from api.matching.embeddings import (
+            SentenceTransformerProvider,
+            SkillEmbeddingIndex,
+            score_batch_v1,
+        )
+
+        provider = SentenceTransformerProvider(
+            model_name=getattr(
+                settings,
+                "MATCHER_EMBEDDING_MODEL",
+                "sentence-transformers/all-MiniLM-L6-v2",
+            )
+        )
+        index = SkillEmbeddingIndex(provider).fit(
+            job_input.skills for _, job_input in pairs
+        )
+        return index, score_batch_v1(candidate, pairs, index)
+
+    vectorizer = fit_corpus_vectorizer(jobs)
     return vectorizer, score_batch(candidate, pairs, vectorizer)
+
+
+def _scoring_context_meta(context) -> dict:
+    """Outcome-dict metadata for whichever scoring context was used."""
+    from api.matching import TfidfVectorizer
+
+    if isinstance(context, TfidfVectorizer):
+        return {
+            "skill_signal": "tfidf",
+            "vectorizer_corpus_fitted": context.is_corpus_fitted,
+            "corpus_size": context.document_count,
+        }
+    # Embedding experiment path (lazy import keeps torch out of the
+    # default path).
+    from api.matching.embeddings import SkillEmbeddingIndex
+
+    assert isinstance(context, SkillEmbeddingIndex)
+    return {
+        "skill_signal": "embedding",
+        "embedding_model": context.model_name,
+        "embedding_dimension": context.dimension,
+        "corpus_size": context.fitted_skill_count,
+    }
 
 
 def _to_decimal(value: float) -> Decimal:
@@ -328,9 +391,8 @@ def compute_and_persist_matches(profile_id: int) -> dict:
             "candidate_id": profile_id,
             "jobs_scored": len(scored),
             "scores_written": len(rows),
-            "vectorizer_corpus_fitted": vectorizer.is_corpus_fitted,
-            "corpus_size": vectorizer.document_count,
             "computed_at": timezone.now().isoformat(),
+            **_scoring_context_meta(vectorizer),
         }
 
     # Past this point the transaction has committed. Populate the match

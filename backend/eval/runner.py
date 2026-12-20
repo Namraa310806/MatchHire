@@ -104,14 +104,17 @@ def rank_jobs_for_candidate(
     return tuple(scored)
 
 
-def evaluate_candidate(
-    dataset: EvalDataset,
-    candidate: EvalCandidate,
-    vectorizer: TfidfVectorizer,
-    k: int = DEFAULT_K,
-) -> CandidateResult:
-    """Rank and score one candidate; needs-review pairs are excluded."""
-    labels = {(label.candidate_id, label.job_id): label.relevance for label in dataset.labels}
+def eligible_jobs_for(
+    dataset: EvalDataset, candidate: EvalCandidate
+) -> tuple[list[EvalJob], int]:
+    """The candidate's ranking pool plus the needs-review exclusion count.
+
+    Shared by the TF-IDF runner and the embedding experiment runner so
+    both exclude ``needs-review`` pairs identically.
+    """
+    labels = {
+        (label.candidate_id, label.job_id): label.relevance for label in dataset.labels
+    }
     excluded = 0
     eligible_jobs = []
     for job in dataset.jobs:
@@ -120,6 +123,20 @@ def evaluate_candidate(
             excluded += 1
         else:
             eligible_jobs.append(job)
+    return eligible_jobs, excluded
+
+
+def evaluate_candidate(
+    dataset: EvalDataset,
+    candidate: EvalCandidate,
+    vectorizer: TfidfVectorizer,
+    k: int = DEFAULT_K,
+) -> CandidateResult:
+    """Rank and score one candidate; needs-review pairs are excluded."""
+    labels = {
+        (label.candidate_id, label.job_id): label.relevance for label in dataset.labels
+    }
+    eligible_jobs, excluded = eligible_jobs_for(dataset, candidate)
 
     ranked = rank_jobs_for_candidate(candidate, eligible_jobs, vectorizer)
     relevances = tuple(labels[(candidate.candidate_id, r.job_id)] for r in ranked)
@@ -138,17 +155,26 @@ def evaluate_candidate(
     )
 
 
+def evaluate_results(
+    dataset: EvalDataset,
+    k: int = DEFAULT_K,
+    vectorizer: TfidfVectorizer | None = None,
+) -> tuple[TfidfVectorizer, list[CandidateResult]]:
+    """Per-candidate results plus the vectorizer used (shared helper)."""
+    vec = vectorizer or fit_job_corpus_vectorizer(dataset.jobs)
+    return vec, [
+        evaluate_candidate(dataset, candidate, vec, k=k)
+        for candidate in dataset.candidates
+    ]
+
+
 def evaluate(
     dataset: EvalDataset,
     k: int = DEFAULT_K,
     vectorizer: TfidfVectorizer | None = None,
 ) -> dict:
     """Run the full evaluation and return a JSON-serializable report."""
-    vec = vectorizer or fit_job_corpus_vectorizer(dataset.jobs)
-    per_candidate = []
-    for candidate in dataset.candidates:
-        result = evaluate_candidate(dataset, candidate, vec, k=k)
-        per_candidate.append(result)
+    vec, per_candidate = evaluate_results(dataset, k=k, vectorizer=vectorizer)
 
     summary_rows = [
         {

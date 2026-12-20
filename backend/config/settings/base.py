@@ -7,6 +7,7 @@ from os import environ
 from pathlib import Path
 from typing import Any
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -206,6 +207,22 @@ GITHUB_TASK_STATUS_TTL_SECONDS = int(
 )
 GITHUB_MAX_REPOS = int(environ.get("GITHUB_MAX_REPOS", "100"))
 GITHUB_MAX_README_REPOS = int(environ.get("GITHUB_MAX_README_REPOS", "10"))
+
+# Matching skill-similarity signal (Phase 4 Gate 8 experiment).
+# "tfidf" (default) is the production v0 matcher. "embedding" swaps ONLY
+# the skill_similarity signal for mean-pooled sentence embeddings —
+# an experiment flag; see docs/EMBEDDING_EXPERIMENT.md. The embedding
+# model loads lazily and only when this is "embedding".
+MATCHER_SKILL_SIGNAL = environ.get("MATCHER_SKILL_SIGNAL", "tfidf").strip().lower()
+_VALID_SKILL_SIGNALS = {"tfidf", "embedding"}
+if MATCHER_SKILL_SIGNAL not in _VALID_SKILL_SIGNALS:
+    raise ImproperlyConfigured(
+        f"MATCHER_SKILL_SIGNAL must be one of {sorted(_VALID_SKILL_SIGNALS)}, "
+        f"got {MATCHER_SKILL_SIGNAL!r}"
+    )
+MATCHER_EMBEDDING_MODEL = environ.get(
+    "MATCHER_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
+)
 
 # Celery Configuration
 CELERY_BROKER_URL = environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")

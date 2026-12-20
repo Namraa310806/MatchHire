@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "redis>=8.1.0",
     "requests>=2.31.0",
+    "sentence-transformers>=6.3.0",
 ]
 
 [tool.hatch.build.targets.wheel]

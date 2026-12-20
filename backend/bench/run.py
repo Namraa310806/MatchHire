@@ -153,7 +153,7 @@ def main() -> None:
     parser.add_argument(
         "--suite",
         default="all",
-        help="comma list: matcher,batch,eval,db,cache or 'all'",
+        help="comma list: matcher,batch,eval,embeddings,db,cache or 'all'",
     )
     parser.add_argument("--json", metavar="PATH", help="write JSON report")
     parser.add_argument("--quiet", action="store_true", help="no terminal summary")
@@ -188,6 +188,25 @@ def main() -> None:
             res = run_benchmark(bench)
             all_results.append(res.to_dict())
             print(f"done {res.benchmark.name}", file=sys.stderr)
+
+    if "embeddings" in suites:
+        try:
+            from bench.embeddings import embeddings_benchmarks
+
+            for bench in embeddings_benchmarks():
+                res = run_benchmark(bench)
+                all_results.append(res.to_dict())
+                print(f"done {res.benchmark.name}", file=sys.stderr)
+        except ImportError as exc:
+            from bench.runner import skipped_result
+
+            all_results.append(
+                skipped_result(
+                    "embeddings.*",
+                    "embeddings",
+                    f"sentence-transformers not importable: {exc}",
+                )
+            )
 
     if "db" in suites:
         _ensure_django()

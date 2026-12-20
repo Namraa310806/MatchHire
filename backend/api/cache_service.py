@@ -27,6 +27,11 @@ Consistency model — generation counters plus a per-run score epoch:
   equals commit order; a delayed post-commit cache write from an older
   run carries a lower epoch and is rejected — overlapping tasks cannot
   overwrite a newer result.
+- Every match payload also embeds the ``matcher_identity`` (skill
+  signal + embedding model) that produced it; a read under a different
+  ``MATCHER_SKILL_SIGNAL``/``MATCHER_EMBEDDING_MODEL`` configuration is
+  a miss, so flipping the experimental flag can never serve scores
+  computed by the other matcher.
 - ``jobs:list:gen`` is bumped by the same job mutations and embedded
   in every job-list payload.
 
@@ -88,6 +93,28 @@ class MatchGenerations:
 
     candidate: int
     jobs: int
+
+
+def matcher_identity() -> str:
+    """Identity of the configured skill-similarity signal.
+
+    ``"tfidf"`` for the production matcher; ``"embedding:<model>"`` for
+    the Gate-8 experiment (includes the exact model identifier so a
+    model swap also invalidates). Read from Django settings on every
+    call — settings are static per process, so this is cheap and always
+    reflects the active configuration.
+    """
+    from django.conf import settings
+
+    signal = getattr(settings, "MATCHER_SKILL_SIGNAL", "tfidf")
+    if signal == "embedding":
+        from api.matching.embeddings.sentence_transformers import (
+            DEFAULT_MODEL_NAME,
+        )
+
+        model = getattr(settings, "MATCHER_EMBEDDING_MODEL", DEFAULT_MODEL_NAME)
+        return f"embedding:{model}"
+    return str(signal)
 
 
 def _match_score_key(candidate_id: int, job_id: int) -> str:
@@ -308,7 +335,12 @@ def store_match_results(
             candidate_id,
         )
         return
-    gen = {"c": generations.candidate, "j": generations.jobs, "e": score_epoch}
+    gen = {
+        "c": generations.candidate,
+        "j": generations.jobs,
+        "e": score_epoch,
+        "m": matcher_identity(),
+    }
     computed_at = timezone.now().isoformat()
     sponsored = frozenset(sponsored_job_ids)
 
@@ -392,6 +424,7 @@ def _match_payload_current(
         gen.get("c") == current.candidate
         and gen.get("j") == current.jobs
         and gen.get("e") == epoch
+        and gen.get("m") == matcher_identity()
     )
 
 

@@ -173,3 +173,38 @@ of the doc's "keywords" are not in the domain vocabulary).
 5. Flat-tail behavior (c07) shows the formula's weakness on
    zero-overlap pairs; nDCG@10 is robust to it only because relevant
    jobs still rank first.
+
+---
+
+## Gate 8 addendum — Embedding matcher v1 experiment (2026-12-12)
+
+**Hypothesis (playbook):** semantic embeddings might beat TF-IDF on
+synonym/near-skill cases v0 fails on.
+
+**Change:** only the `skill_similarity` signal — mean-pooled
+all-MiniLM-L6-v2 embeddings + cosine, same 50/30/20 formula, same
+dataset, same labels, same metrics. Full methodology and per-case
+analysis: `docs/EMBEDDING_EXPERIMENT.md`.
+
+**Measured results (same pairs, same labels):**
+
+| Metric | v0 TF-IDF | v1 Embedding | Δ |
+|---|---|---|---|
+| Precision@5 | 0.9200 | 0.8600 | −0.0600 |
+| Precision@10 | 0.8600 | 0.8000 | −0.0600 |
+| nDCG@10 | 0.9498 | 0.9093 | −0.0405 |
+| MRR | 1.0000 | 1.0000 | 0.0000 |
+
+**Explanation:** the synonym win appeared only for c01_ml_fresher
+(nDCG → 1.000, perfect ordering). It was outweighed by semantic false
+positives (c09_qa: backend-Python job j21 rank 19→4; c02: Linux SysAdmin
+into top-10) and mean-pooling dilution of rare discriminative skills
+(c04_vlsi_embedded: hardware-verification jobs j45/j47/j49 pushed out
+of top-10 by generic Python/Linux/SOC jobs). "Tied" candidates still
+showed large irrelevant-tail reshuffles invisible to the metrics.
+
+**Decision: don't ship.** TF-IDF remains the production matcher
+(`MATCHER_SKILL_SIGNAL=tfidf` default). v1 stays available behind the
+flag and in eval/bench only. Caveat: rubric labels correlate with
+matcher inputs and may under-credit genuinely relevant semantic
+matches — a human-labeled set is the prerequisite for any revisit.
