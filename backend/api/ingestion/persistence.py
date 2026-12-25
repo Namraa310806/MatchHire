@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from django.db import transaction
 
-from api import cache_service
+from api import cache_service, matching_work
 from api.extraction.domain_keywords import extract_domain_keywords
 from api.models import IngestionSource, Job, JobSkill, Skill
 
@@ -24,6 +24,10 @@ class IngestionResult:
     jobs_skipped: int
     validation_errors: list[ValidationError]
     skill_associations_created: int
+    # True when a committed change can affect matching scores (new job,
+    # or a change to the matcher's job-side inputs). Drives both cache
+    # invalidation and the durable Phase 4.2 corpus-dirty mark.
+    matching_corpus_changed: bool = False
 
 
 def bulk_upsert_jobs(
@@ -74,15 +78,20 @@ def bulk_upsert_jobs(
             skill_associations_created=0,
         )
 
-    # Perform upsert in a transaction
+    # Perform upsert in a transaction. The durable corpus-dirty mark is
+    # written inside the same transaction so a committed matching-relevant
+    # change can never lose its trigger; the drain wakeup dispatch is
+    # deferred to on_commit inside mark_job_corpus_dirty.
     with transaction.atomic():
         result = _perform_upsert(valid_records)
+        if result.matching_corpus_changed:
+            matching_work.mark_job_corpus_dirty()
 
     # Job-list and match caches are only stale when listing content or
-    # scoring inputs actually changed — last_seen_at-only touches do not
-    # count. Invalidation runs after commit so readers never see a
-    # generation bump for uncommitted data.
-    if result.jobs_created or result.jobs_updated:
+    # scoring inputs actually changed — last_seen_at-only touches and
+    # non-matching field updates do not count. Invalidation runs after
+    # commit so readers never see a generation bump for uncommitted data.
+    if result.jobs_created or result.jobs_updated or result.matching_corpus_changed:
         cache_service.invalidate_job_caches()
 
     result.jobs_processed = len(records)
@@ -184,6 +193,7 @@ def _perform_upsert(records: list[JobRecord]) -> IngestionResult:
     jobs_created = 0
     jobs_updated = 0
     skill_associations_created = 0
+    corpus_changed = False
 
     # Group records by source for efficient querying
     records_by_source: dict[int, list[JobRecord]] = defaultdict(list)
@@ -220,26 +230,47 @@ def _perform_upsert(records: list[JobRecord]) -> IngestionResult:
             # Compute content hash
             job_hash = compute_job_hash(record)
 
-            if existing_job:
-                # Check if content changed
-                if existing_job.job_hash != job_hash:
-                    # Update existing job
+            if existing_job and existing_job.job_hash == job_hash:
+                # Content unchanged: only last_seen_at and skill
+                # associations can differ. Skills are matching inputs,
+                # so a JobSkill change still marks the corpus dirty.
+                existing_job.last_seen_at = existing_job.last_seen_at  # Trigger auto_now
+                existing_job.save(update_fields=["last_seen_at"])
+                created, skills_changed, _names = _upsert_skills(
+                    existing_job, record.skills
+                )
+                skill_associations_created += created
+                corpus_changed = corpus_changed or skills_changed
+            else:
+                # New job, or content changed: compare the full
+                # match-relevant signature before/after so updates that
+                # cannot affect scores (e.g. salary-only) create no work.
+                before_sig = (
+                    _job_matching_signature(
+                        existing_job,
+                        _job_skill_names(existing_job),
+                    )
+                    if existing_job
+                    else None
+                )
+                if existing_job:
                     _update_job(existing_job, record, job_hash)
                     jobs_updated += 1
+                    job_for_skills = existing_job
                 else:
-                    # No change, just update last_seen_at
-                    existing_job.last_seen_at = existing_job.last_seen_at  # Trigger auto_now
-                    existing_job.save(update_fields=["last_seen_at"])
-            else:
-                # Create new job
-                new_job = _create_job(record, job_hash)
-                jobs_created += 1
+                    job_for_skills = _create_job(record, job_hash)
+                    jobs_created += 1
+                    corpus_changed = True
 
-            # Handle skill associations
-            skill_count = _upsert_skills(
-                existing_job if existing_job else new_job, record.skills
-            )
-            skill_associations_created += skill_count
+                created, _skills_changed, final_names = _upsert_skills(
+                    job_for_skills, record.skills
+                )
+                skill_associations_created += created
+                if existing_job:
+                    after_sig = _job_matching_signature(
+                        job_for_skills, final_names
+                    )
+                    corpus_changed = corpus_changed or before_sig != after_sig
 
     return IngestionResult(
         jobs_processed=0,  # Set by caller
@@ -248,6 +279,7 @@ def _perform_upsert(records: list[JobRecord]) -> IngestionResult:
         jobs_skipped=0,
         validation_errors=[],
         skill_associations_created=skill_associations_created,
+        matching_corpus_changed=corpus_changed,
     )
 
 
@@ -339,7 +371,38 @@ def _update_job(job: Job, record: JobRecord, job_hash: str) -> None:
     job.save()
 
 
-def _upsert_skills(job: Job, skill_names: list[str]) -> int:
+def _job_skill_names(job: Job) -> frozenset[str]:
+    """Current JobSkill name set for a job (matching input)."""
+    return frozenset(
+        JobSkill.objects.filter(job=job).values_list("skill__name", flat=True)
+    )
+
+
+def _job_matching_signature(
+    job: Job, skill_names
+) -> tuple:
+    """Fingerprint of every job-side input the matcher reads.
+
+    Mirrors ``matching_service._job_corpus_fingerprint`` inputs:
+    experience bounds, domain keywords, skill names, eligibility, and
+    sponsorship fields. Ingestion never writes is_active or the
+    sponsorship fields, but they are included so the signature stays
+    correct if that ever changes.
+    """
+    return (
+        str(job.experience_min_years),
+        str(job.experience_max_years),
+        tuple(sorted(job.domain_keywords or [])),
+        tuple(sorted(skill_names)),
+        job.is_active,
+        job.is_sponsored,
+        str(job.sponsored_boost),
+    )
+
+
+def _upsert_skills(
+    job: Job, skill_names: list[str]
+) -> tuple[int, bool, frozenset[str]]:
     """Create or update skill associations for a job.
 
     Removes old skill associations and creates new ones.
@@ -350,7 +413,10 @@ def _upsert_skills(job: Job, skill_names: list[str]) -> int:
         skill_names: List of skill names
 
     Returns:
-        Number of skill associations created
+        (associations_created, changed, final_skill_names) where
+        ``changed`` is True when the resulting JobSkill name set
+        differs from before — a matching-relevant change even when the
+        job content hash is unchanged.
     """
     # Get existing skills for this job
     existing_skills = set(
@@ -375,4 +441,6 @@ def _upsert_skills(job: Job, skill_names: list[str]) -> int:
         ]
         JobSkill.objects.bulk_create(job_skills)
 
-    return len(skills_to_add)
+    return len(skills_to_add), bool(skills_to_add or skills_to_remove), frozenset(
+        new_skill_names
+    )

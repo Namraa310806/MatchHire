@@ -13,7 +13,7 @@ would change without writing; ``--commit`` applies.
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
-from api import cache_service
+from api import cache_service, matching_work
 from api.extraction.domain_keywords import extract_domain_keywords
 from api.models import Job
 
@@ -65,8 +65,10 @@ class Command(BaseCommand):
             with transaction.atomic():
                 Job.objects.bulk_update(updates, ["domain_keywords"])
             # domain_keywords feed job-list filters and the match
-            # keyword_overlap signal — invalidate after commit.
+            # keyword_overlap signal — invalidate after commit, and mark
+            # the corpus dirty so MatchScore rows are recomputed.
             cache_service.invalidate_job_caches()
+            matching_work.mark_job_corpus_dirty()
 
         verb = "updated" if commit else "would update"
         self.stdout.write(

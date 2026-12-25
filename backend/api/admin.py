@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.contrib.auth import get_permission_codename
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
-from . import cache_service
+from . import cache_service, matching_work
 from .models import (
     ApplicationClick,
     CandidateGitHubProfile,
@@ -80,10 +80,17 @@ class CandidateProfileAdmin(admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        if change and self._MATCHING_INPUT_FIELDS & set(
-            getattr(form, "changed_data", ())
-        ):
+        if not change:
+            # New profile via admin: no match caches exist yet, but the
+            # candidate must be scored — durable Phase 4.2 work mark.
+            matching_work.mark_candidate_dirty(obj.pk)
+            return
+        if self._MATCHING_INPUT_FIELDS & set(getattr(form, "changed_data", ())):
             cache_service.invalidate_candidate_matches(obj.pk)
+            # Durable Phase 4.2 trigger: matching inputs changed, so the
+            # candidate's scores must be recomputed (autocommit path —
+            # the mark commits immediately and dispatch is post-commit).
+            matching_work.mark_candidate_dirty(obj.pk)
 
     def delete_model(self, request, obj):
         cache_service.invalidate_candidate_matches(obj.pk)
@@ -217,11 +224,15 @@ class WorkExperienceAdmin(admin.ModelAdmin):
         # The matcher does not read WorkExperience rows directly (it
         # uses CandidateProfile.total_experience_years), but experience
         # edits are candidate-evidence changes: invalidate so caches
-        # can never serve scores computed against a stale profile.
+        # can never serve scores computed against a stale profile, and
+        # mark durable matching work (conservative — consistent with
+        # the Phase 4.1 invalidation decision).
         cache_service.invalidate_candidate_matches(obj.candidate_id)
+        matching_work.mark_candidate_dirty(obj.candidate_id)
 
     def delete_model(self, request, obj):
         cache_service.invalidate_candidate_matches(obj.candidate_id)
+        matching_work.mark_candidate_dirty(obj.candidate_id)
         super().delete_model(request, obj)
 
 
@@ -434,6 +445,9 @@ class JobAdmin(admin.ModelAdmin):
         super().save_model(request, obj, form, change)
         if change and self._SPONSORSHIP_FIELDS & set(form.changed_data):
             cache_service.invalidate_job_caches()
+            # Sponsored fields are match-score inputs (final_score), so
+            # the whole corpus needs recomputation — durable mark.
+            matching_work.mark_job_corpus_dirty()
 
 
 @admin.register(JobSkill)

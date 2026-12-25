@@ -1184,3 +1184,39 @@ def compute_matches(self, candidate_id: int) -> dict[str, Any]:
         if self.request.retries < self.max_retries:
             raise self.retry(exc=exc) from None
         raise
+
+
+@shared_task(
+    bind=True,
+    max_retries=3,
+    default_retry_delay=30,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    queue="match_queue",
+    autoretry_for=(OperationalError,),
+)
+def drain_match_work(self) -> dict[str, Any]:
+    """Drain durable matching work: candidate rows + job corpus.
+
+    Single bounded entry point for Phase 4.2 triggers. Reads only
+    PostgreSQL durable state (``MatchCorpusState`` /
+    ``CandidateMatchWork``); Redis/broker loss cannot lose work because
+    the periodic Beat schedule re-dispatches this task and every mark
+    leaves a committed row behind. Scoring always delegates to
+    ``compute_and_persist_matches`` — no duplicated matching logic.
+
+    Returns:
+        Stats dict (claimed/processed/failed/stale/continued counters).
+    """
+    from api import matching_work
+
+    try:
+        return matching_work.drain_available_work()
+    except OperationalError:
+        raise  # autoretry_for handles transient DB failures
+    except Exception as exc:
+        logger.exception("drain_match_work failed")
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc) from None
+        raise

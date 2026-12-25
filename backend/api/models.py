@@ -538,3 +538,72 @@ class CandidateGitHubProfile(models.Model):
 
     def __str__(self) -> str:
         return f"{self.profile.user.email} - github:{self.github_username}"  # type: ignore[no-any-return]
+
+
+class MatchCorpusState(models.Model):
+    """Singleton durable state for global job-corpus matching work.
+
+    Source of truth for "the job corpus changed; every candidate needs
+    re-scoring". Redis/Celery only provide wakeups — this row is what
+    survives broker, Redis, and worker loss (Phase 4.2, DECISIONS.md).
+
+    Dirty iff ``generation > drained_generation``. ``pass_generation``
+    and ``cursor`` describe the in-progress bounded drain pass;
+    ``claim_token``/``claim_expires_at`` are a per-batch mutex so
+    concurrent drain workers cannot process the same batch. Always
+    accessed as the single row with ``id=1``.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    generation = models.BigIntegerField(default=0)
+    drained_generation = models.BigIntegerField(default=0)
+    pass_generation = models.BigIntegerField(null=True, blank=True)
+    cursor = models.BigIntegerField(default=0)
+    claim_token = models.CharField(max_length=64, blank=True, default="")
+    claim_expires_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "match_corpus_state"
+        verbose_name = "match corpus state"
+        verbose_name_plural = "match corpus states"
+
+    def __str__(self) -> str:
+        return (
+            f"corpus gen={self.generation} drained={self.drained_generation} "
+            f"cursor={self.cursor}"
+        )
+
+
+class CandidateMatchWork(models.Model):
+    """Durable per-candidate dirty state for matching recomputation.
+
+    One row per candidate that has ever had matching-relevant input
+    change. Dirty iff ``generation > acked_generation``; every mark
+    bumps ``generation`` so a worker that claimed an older generation
+    can never acknowledge newer work that arrived mid-compute.
+
+    ``claimed_generation``/``claim_token``/``claim_expires_at`` implement
+    the claim; ack writes ``acked_generation = claimed_generation``.
+    ``attempts``/``last_error`` are observability only — failed rows
+    stay dirty and are retried by later drains and the periodic sweep.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    candidate = models.OneToOneField(CandidateProfile, on_delete=models.CASCADE)
+    generation = models.BigIntegerField(default=0)
+    acked_generation = models.BigIntegerField(default=0)
+    claimed_generation = models.BigIntegerField(null=True, blank=True)
+    claim_token = models.CharField(max_length=64, blank=True, default="")
+    claim_expires_at = models.DateTimeField(null=True, blank=True)
+    attempts = models.IntegerField(default=0)
+    last_error = models.TextField(blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "match_candidate_work"
+        verbose_name = "candidate match work"
+        verbose_name_plural = "candidate match work items"
+
+    def __str__(self) -> str:
+        return f"candidate {self.candidate_id} gen={self.generation}"

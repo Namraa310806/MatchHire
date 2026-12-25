@@ -17,7 +17,7 @@ from typing import Any
 
 from django.db import transaction
 
-from api import cache_service
+from api import cache_service, matching_work
 from api.evidence import SOURCE_RESUME, link_skill
 from api.extraction import (
     DomainKeywordMatch,
@@ -62,6 +62,8 @@ def persist_resume_extraction(
     """
     dictionary = get_skills_dictionary()
     skills_linked = 0
+    old_keywords = list(profile.extracted_domain_keywords or [])
+    old_experience = profile.total_experience_years
 
     for match in skills:
         category = dictionary.get_category(match.canonical_name) or match.category
@@ -93,6 +95,16 @@ def persist_resume_extraction(
             "updated_at",
         ]
     )
+
+    # Durable matching trigger: profile-level matcher inputs changed.
+    # Skill additions are already marked by link_skill; this covers
+    # domain keywords and experience. The mark commits with this
+    # transaction; dispatch is post-commit best-effort.
+    if (
+        profile.extracted_domain_keywords != old_keywords
+        or profile.total_experience_years != old_experience
+    ):
+        matching_work.mark_candidate_dirty(profile.pk)
 
     return {
         "skills_found": len(skills),

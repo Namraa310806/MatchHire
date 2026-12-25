@@ -224,6 +224,20 @@ MATCHER_EMBEDDING_MODEL = environ.get(
     "MATCHER_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"
 )
 
+# Durable matching-work drain (Phase 4.2). Bounds per-invocation work;
+# the drain self-continues while claimable work remains and the
+# PeriodicTask sweep (default 300s, see migration 0012) recovers missed
+# dispatches.
+MATCH_DRAIN_CANDIDATE_BATCH_SIZE = int(
+    environ.get("MATCH_DRAIN_CANDIDATE_BATCH_SIZE", "50")
+)
+MATCH_DRAIN_CORPUS_BATCH_SIZE = int(environ.get("MATCH_DRAIN_CORPUS_BATCH_SIZE", "25"))
+MATCH_DRAIN_MAX_BATCHES = int(environ.get("MATCH_DRAIN_MAX_BATCHES", "10"))
+MATCH_WORK_CLAIM_TTL_SECONDS = int(environ.get("MATCH_WORK_CLAIM_TTL_SECONDS", "600"))
+MATCH_WORK_RETRY_DELAY_SECONDS = int(
+    environ.get("MATCH_WORK_RETRY_DELAY_SECONDS", "300")
+)
+
 # Celery Configuration
 CELERY_BROKER_URL = environ.get("CELERY_BROKER_URL", "redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = environ.get("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")

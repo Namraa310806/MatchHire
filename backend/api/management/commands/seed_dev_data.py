@@ -23,7 +23,7 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from api import sponsorship
+from api import matching_work, sponsorship
 from api.evidence import SOURCE_MANUAL, link_skill
 from api.ingestion.pipeline import process_batch
 from api.models import (
@@ -223,6 +223,11 @@ class Command(BaseCommand):
                     "bio": candidate_data["bio"],
                 },
             )
+
+            if profile_created:
+                # Every new profile is matching work (Phase 4.2), same
+                # rule as signup/admin/lazy creation paths.
+                matching_work.mark_candidate_dirty(profile.pk)
 
             action = "Created" if user_created else "Reused"
             profile_action = "Created" if profile_created else "Reused"

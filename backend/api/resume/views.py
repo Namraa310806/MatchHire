@@ -19,6 +19,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from api import matching_work
 from api.models import CandidateProfile
 from api.resume import services
 from api.resume import status as resume_status
@@ -31,7 +32,10 @@ _CONSENT_TRUE = {"true", "1", "on", "yes"}
 
 
 def _get_profile(user: Any) -> CandidateProfile:
-    profile, _ = CandidateProfile.objects.get_or_create(user=user)
+    profile, created = CandidateProfile.objects.get_or_create(user=user)
+    if created:
+        # Lazily-created profile: still matching work (Phase 4.2).
+        matching_work.mark_candidate_dirty(profile.pk)
     return cast(CandidateProfile, profile)
 
 

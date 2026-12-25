@@ -13,7 +13,7 @@ Usage:
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from api import cache_service
+from api import cache_service, matching_work
 from api.extraction import extract_skills, get_skills_dictionary
 from api.models import Job, JobSkill, Skill
 
@@ -101,6 +101,9 @@ class Command(BaseCommand):
         # reach this point.
         if committed_changes:
             cache_service.invalidate_job_caches()
+            # JobSkill rows are match inputs — mark the corpus dirty so
+            # scores are recomputed, not just caches invalidated.
+            matching_work.mark_job_corpus_dirty()
 
         # Report summary
         self.stdout.write("")

@@ -25,6 +25,8 @@ This document defines the implementation-ready database schema for MatchHire. Al
 - `Job`: Job listings from sources
 - `JobSkill`: Skills required by jobs
 - `MatchScore`: Candidate-job match scores
+- `MatchCorpusState`: Singleton durable job-corpus dirty state (Phase 4.2)
+- `CandidateMatchWork`: Per-candidate durable matching dirty state (Phase 4.2)
 - `ApplicationClick`: Candidate application clicks
 - `CandidateSkillEvidence`: Per-source skill provenance (Phase 3C)
 - `CandidateGitHubProfile`: Connected GitHub account + sync snapshot (Phase 3C)
@@ -596,6 +598,66 @@ This document defines the implementation-ready database schema for MatchHire. Al
 
 ---
 
+### MatchCorpusState
+
+**Purpose:** Singleton durable record of global job-corpus matching work (Phase 4.2). Source of truth for "the job corpus changed; every candidate needs re-scoring" — survives broker, Redis, and worker loss. Always the single row with `id=1`.
+
+**Fields:**
+- `id` (BigAutoField, PK): Always `1` (singleton enforced by application code)
+- `generation` (BigIntegerField, default 0): Bumped on every matching-relevant corpus mark; coalesces bursts
+- `drained_generation` (BigIntegerField, default 0): Last generation whose full candidate pass completed; dirty iff `generation > drained_generation`
+- `pass_generation` (BigIntegerField, null, blank): Generation of the in-progress drain pass
+- `cursor` (BigIntegerField, default 0): Last `CandidateProfile.id` processed in the current pass (bounded resumable batches)
+- `claim_token` (CharField, max 64, blank): Per-batch mutex token held by the worker draining a batch
+- `claim_expires_at` (DateTimeField, null, blank): Claim expiry; recovers crashed workers
+- `updated_at` (DateTimeField, auto_now): Last update timestamp
+
+**Indexes:**
+- Primary key only (single-row table)
+
+**Relationships:**
+- None (singleton state row)
+
+**Lifecycle:**
+- Created lazily on the first matching-relevant job-corpus change
+- `generation` increments per mark; `drained_generation` catches up when a full candidate pass completes
+- A generation bump mid-pass aborts acknowledgement of the older pass and starts a fresh pass
+
+---
+
+### CandidateMatchWork
+
+**Purpose:** Durable per-candidate dirty state for matching recomputation (Phase 4.2). One row per candidate that has had matching-relevant input change; dirty iff `generation > acked_generation`.
+
+**Fields:**
+- `id` (BigAutoField, PK): Unique identifier
+- `candidate` (OneToOneField to CandidateProfile, on_delete=CASCADE): The candidate this work row belongs to
+- `generation` (BigIntegerField, default 0): Bumped on every matching-relevant mark; prevents an older in-flight worker from acknowledging newer work
+- `acked_generation` (BigIntegerField, default 0): Last generation whose matching run completed successfully
+- `claimed_generation` (BigIntegerField, null, blank): Generation held by the current claim
+- `claim_token` (CharField, max 64, blank): Claim mutex token
+- `claim_expires_at` (DateTimeField, null, blank): Claim expiry; expired claims are reclaimable
+- `attempts` (IntegerField, default 0): Failed-recompute counter (observability)
+- `last_error` (TextField, blank): Last failure detail (observability)
+- `updated_at` (DateTimeField, auto_now): Last update timestamp
+
+**Constraints:**
+- Unique on `candidate` (one work row per candidate; repeated marks coalesce into generation bumps)
+
+**Indexes:**
+- Unique index on `candidate`
+- Dirty-work scans filter on `generation > acked_generation` with claim-expiry predicates
+
+**Relationships:**
+- One-to-one with `CandidateProfile` (cascade delete)
+
+**Lifecycle:**
+- Created on the first matching-relevant candidate change
+- Deleted implicitly with the candidate profile
+- Failed rows stay dirty (`acked_generation < generation`) and are retried by later drains and the periodic sweep
+
+---
+
 ### ApplicationClick
 
 **Purpose:** Record when candidates click to apply for jobs.
@@ -682,7 +744,7 @@ This document defines the implementation-ready database schema for MatchHire. Al
 
 **CASCADE Deletes:**
 - User → CandidateProfile (profile deleted with user)
-- CandidateProfile → CandidateSkill, WorkExperience, MatchScore, ApplicationClick, Subscription
+- CandidateProfile → CandidateSkill, WorkExperience, MatchScore, ApplicationClick, Subscription, CandidateMatchWork
 - IngestionSource → FetchRun (source deletion removes fetch history)
 - Job → JobSkill, MatchScore, ApplicationClick
 

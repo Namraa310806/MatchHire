@@ -25,6 +25,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from api import matching_work
 from api.models import CandidateProfile, User
 
 
@@ -111,7 +112,10 @@ class RegisterView(APIView):
             last_name=last_name,
             is_active=True,
         )
-        CandidateProfile.objects.create(user=user)
+        profile = CandidateProfile.objects.create(user=user)
+        # Every new profile is matching work: even an empty profile must
+        # eventually be scored once the corpus is drained (Phase 4.2).
+        matching_work.mark_candidate_dirty(profile.pk)
 
         return Response(
             {

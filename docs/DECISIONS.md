@@ -2512,3 +2512,143 @@ only produced by manual dispatch.
 **Open questions for approval:** sweep interval; whether ingestion
 should enqueue per-candidate immediately for small candidate counts;
 whether admin mutations enqueue or rely on the sweep.
+
+---
+
+## Phase 4.2: Durable Matching Triggers and Reconciliation
+
+**Status:** Implemented
+
+### F1 Correction — Database-Backed Work State (approved design)
+
+**Decision:** Matching-trigger work is recorded in two new PostgreSQL
+tables (`match_corpus_state`, `match_candidate_work`) as the sole source
+of truth. Redis/Celery provide only fast wakeups; every committed
+matching-relevant change writes durable dirty state inside the same
+transaction (or immediately after, for autocommit admin paths) BEFORE
+any task dispatch is attempted. Dispatch uses `transaction.on_commit`;
+if the broker publish fails, the durable row survives and the periodic
+reconciliation sweep recovers it.
+
+**Rationale:** The Phase 4.1 proposal used a Redis dirty marker plus
+`on_commit` dispatch. Both can lose work: a Redis flush/restart drops
+the marker, and `on_commit` publication fails silently when the broker
+is down after the DB commit. A DB row cannot be lost by either failure
+mode, so recovery never depends on Redis or broker availability.
+
+**Alternatives considered:**
+- Redis dirty set + sweep: rejected — Redis is explicitly disposable in
+  this codebase (cache_service degrades to misses); it cannot hold the
+  only copy of pending work.
+- Celery ETA/countdown per candidate: rejected — unbounded task fan-out
+  on corpus changes and no durable record if publish fails.
+- Generic job-queue framework (e.g., django-db-gevent queues): rejected
+  as over-engineered; two small purpose-built tables suffice.
+
+### Work Model and Claim/Ack Semantics
+
+**`MatchCorpusState` (singleton, pk=1):**
+- `generation`: incremented on every matching-relevant job-corpus mark.
+- `drained_generation`: last generation whose full candidate pass
+  completed. Dirty iff `generation > drained_generation`.
+- `pass_generation`/`cursor`: in-progress drain pass state; `cursor` is
+  the last `CandidateProfile.id` processed, giving bounded resumable
+  batches across task invocations.
+- `claim_token`/`claim_expires_at`: per-batch mutex so concurrent drain
+  workers cannot process the same batch; expiry (10 min) recovers
+  crashed workers.
+
+**`CandidateMatchWork` (one row per candidate, unique on `candidate`):**
+- `generation`/`acked_generation`: same monotonic-counter pattern;
+  dirty iff `generation > acked_generation`. Every mark MUST bump
+  `generation` — that is what prevents an older in-flight worker from
+  acknowledging newer work.
+- `claimed_generation`/`claim_token`/`claim_expires_at`: claim fields;
+  ack writes `acked_generation = claimed_generation`, so a mark that
+  lands mid-compute leaves the row dirty.
+- `attempts`/`last_error`: observability for failed recomputes; failed
+  rows stay dirty and are retried by later drains/sweeps (no attempt
+  cap — reconciliation is the retry mechanism).
+
+**Matching-relevant change detection:**
+- Job side: `bulk_upsert_jobs` computes a per-job matching signature
+  (`experience_min/max_years`, `domain_keywords`, JobSkill name set,
+  `is_active`, `is_sponsored`, `sponsored_boost`). Corpus is marked
+  dirty only when the signature actually changes (or a job is created).
+  Same-hash re-ingestion and `last_seen_at`-only touches create no work.
+  Skill-only `JobSkill` changes on unchanged-hash jobs DO mark dirty —
+  this also fixes a pre-existing gap where such changes skipped cache
+  invalidation entirely.
+- Candidate side: marks fire only when the merged `CandidateSkill`
+  name set or the profile's matching fields
+  (`extracted_domain_keywords`, `total_experience_years`) actually
+  change. Evidence `detail` payloads and `proficiency` are not matcher
+  inputs and do not trigger work.
+
+**Trigger points:** `bulk_upsert_jobs` (ingestion task + `ingest_jobs`
+command + seed), `retag_skills`, `backfill_job_domain_keywords`,
+`JobAdmin` sponsorship edits, `api.evidence.link_skill` /
+`replace_source_evidence` / `remove_source_evidence` (resume parse,
+GitHub sync/disconnect, manual links, seed),
+`resume.services.persist_resume_extraction`,
+`CandidateProfileAdmin` matching-field edits, `WorkExperienceAdmin`
+save/delete (conservative — consistent with Phase 4.1 cache
+invalidation even though the matcher reads only
+`total_experience_years`).
+
+**Profile creation is always matching work.** Every production
+`CandidateProfile` creation path marks the new candidate dirty, even
+when the profile has no resume or skills and the corpus is clean:
+`RegisterView` signup, `CandidateProfileAdmin` add (`change=False` —
+cache invalidation is still skipped since a new pk has no cached
+matches), `seed_dev_data` (`profile_created` only, so re-runs do not
+re-mark), and the lazy `get_or_create` fallbacks in
+`api/resume/views._get_profile` and `api/github/views._get_profile`
+(for users without a profile, e.g. shell-created accounts). Rationale:
+"a candidate exists ⇒ eventually scored" is an explicit invariant, not
+an emergent property of later mutations; the corpus drain would cover
+new profiles anyway, but candidate-specific work guarantees scoring
+even if the corpus never changes again.
+
+### Celery Orchestration
+
+- `api.tasks.drain_match_work` (queue `match_queue`): single bounded
+  entry point. Each invocation processes up to
+  `MATCH_DRAIN_MAX_BATCHES` iterations of (candidate-work batch +
+  corpus batch), then self-continues via `apply_async` only while
+  durable work remains. No per-candidate task fan-out; scoring always
+  goes through `compute_and_persist_matches`, preserving fingerprint,
+  score-epoch, matcher-identity, and persistence fencing.
+- Candidate rows are claimed under `select_for_update`
+  (`skip_locked` on PostgreSQL; plain `select_for_update` elsewhere;
+  no-op on SQLite) so two workers cannot process the same row.
+- A `"stale"` scoring outcome releases the claim WITHOUT acking — the
+  row stays dirty for the next pass. `"completed"` acks only the
+  generation that was claimed.
+- Corpus pass completion is acknowledged only when
+  `generation == pass_generation` at finalize time inside the row
+  lock; a generation bump mid-pass starts a fresh pass instead of
+  clearing newer work.
+
+### Periodic Reconciliation
+
+- `drain_match_work` is registered as a `PeriodicTask` (django-celery-beat
+  `DatabaseScheduler`, already the project scheduler) every **300
+  seconds** via data migration. Rationale: bounds worst-case staleness
+  after a missed/lost dispatch to ~5 minutes while costing ~3 cheap
+  queries per clean run; the interval is a `PeriodicTask` row editable
+  in Django admin without a deploy.
+- The sweep reads only durable DB state, is idempotent, coexists with
+  immediate `on_commit` dispatch, and is the recovery path for broker,
+  Redis, or worker loss.
+
+### Guarantees and Non-Guarantees
+
+- Guaranteed: a committed matching-relevant change is never permanently
+  lost (durable row); work is processed at-least-once; stale scoring
+  results cannot ack newer generations; batches are bounded.
+- NOT guaranteed: exactly-once execution (duplicate computes are
+  possible and harmless — matching is idempotent); immediate dispatch
+  when the broker is down (bounded by sweep interval); a hard cap on
+  retries for a permanently failing candidate (it stays dirty and is
+  retried each sweep — visible via `attempts`/`last_error`).

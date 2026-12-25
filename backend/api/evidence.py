@@ -29,6 +29,7 @@ from typing import Any
 
 from django.db import transaction
 
+from api import matching_work
 from api.models import (
     CandidateProfile,
     CandidateSkill,
@@ -48,6 +49,28 @@ def _validate_source(source: str) -> None:
         raise ValueError(f"Unknown evidence source: {source!r}")
 
 
+def _candidate_skill_name_set(candidate: CandidateProfile) -> frozenset[str]:
+    """Current merged CandidateSkill name set (the matcher input)."""
+    return frozenset(
+        CandidateSkill.objects.filter(candidate=candidate).values_list(
+            "skill__name", flat=True
+        )
+    )
+
+
+def _mark_if_skill_set_changed(
+    candidate: CandidateProfile, before: frozenset[str]
+) -> None:
+    """Durably mark matching work dirty iff the skill set changed.
+
+    Evidence ``detail`` payloads and ``proficiency`` are not matcher
+    inputs, so only membership changes in the merged CandidateSkill
+    name set trigger recomputation.
+    """
+    if _candidate_skill_name_set(candidate) != before:
+        matching_work.mark_candidate_dirty(candidate.pk)
+
+
 @transaction.atomic
 def link_skill(
     candidate: CandidateProfile,
@@ -56,11 +79,20 @@ def link_skill(
     source: str,
     detail: dict[str, Any] | None = None,
     proficiency: str = "",
+    mark_dirty: bool = True,
 ) -> tuple[CandidateSkill, bool, CandidateSkillEvidence, bool]:
     """Link a skill to a candidate with source evidence (additive).
 
     Ensures the merged ``CandidateSkill`` row exists and upserts the
     ``(candidate, skill, source)`` evidence row. Never deletes anything.
+
+    Marks durable matching work dirty only when the merged
+    ``CandidateSkill`` set actually grows — the matcher reads skill
+    names only, so evidence rows for an already-linked skill, detail
+    updates, and no-op relinks cannot change match scores.
+    ``mark_dirty=False`` is for bulk callers
+    (``replace_source_evidence``) that mark once after comparing the
+    before/after skill set.
 
     Returns:
         (candidate_skill, candidate_skill_created,
@@ -84,6 +116,9 @@ def link_skill(
     if not ev_created and detail is not None and evidence.detail != detail:
         evidence.detail = detail
         evidence.save(update_fields=["detail", "updated_at"])
+
+    if mark_dirty and cs_created:
+        matching_work.mark_candidate_dirty(candidate.pk)
 
     return candidate_skill, cs_created, evidence, ev_created
 
@@ -110,14 +145,16 @@ def replace_source_evidence(
         raise ValueError("replace_source_evidence must not be used for resume evidence")
 
     CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
+    before = _candidate_skill_name_set(candidate)
     CandidateSkillEvidence.objects.filter(candidate=candidate, source=source).delete()
 
     written = 0
     for skill, detail in items:
-        link_skill(candidate, skill, source=source, detail=detail)
+        link_skill(candidate, skill, source=source, detail=detail, mark_dirty=False)
         written += 1
 
     removed = reconcile_candidate_skills(candidate)
+    _mark_if_skill_set_changed(candidate, before)
     return written, removed
 
 
@@ -131,12 +168,14 @@ def remove_source_evidence(candidate: CandidateProfile, source: str) -> tuple[in
     _validate_source(source)
 
     CandidateProfile.objects.select_for_update().get(pk=candidate.pk)
+    before = _candidate_skill_name_set(candidate)
 
     deleted, _by_model = CandidateSkillEvidence.objects.filter(
         candidate=candidate, source=source
     ).delete()
 
     removed = reconcile_candidate_skills(candidate)
+    _mark_if_skill_set_changed(candidate, before)
     return int(deleted), removed
 
 

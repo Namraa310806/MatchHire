@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from api import matching_work
 from api.github import client as github_client
 from api.github import services as github_services
 from api.github import status as github_status
@@ -29,7 +30,10 @@ logger = logging.getLogger(__name__)
 
 
 def _get_profile(user: Any) -> CandidateProfile:
-    profile, _ = CandidateProfile.objects.get_or_create(user=user)
+    profile, created = CandidateProfile.objects.get_or_create(user=user)
+    if created:
+        # Lazily-created profile: still matching work (Phase 4.2).
+        matching_work.mark_candidate_dirty(profile.pk)
     return cast(CandidateProfile, profile)
 
 
