@@ -9,6 +9,8 @@ from .auth_views import (
     RegisterView,
 )
 from .github.views import GitHubConnectionView, GitHubSyncStatusView
+from .jobs.views import JobApplyView, JobDetailView, JobListView
+from .matches.views import MatchDetailView, MatchFeedView
 from .resume.views import ResumeStatusView, ResumeUploadView
 from .views import HealthCheckView
 
@@ -34,5 +36,16 @@ urlpatterns = [
         "profile/github/status/<str:task_id>/",
         GitHubSyncStatusView.as_view(),
         name="github-sync-status",
+    ),
+    # Job discovery and application (Phase 5A)
+    path("jobs/", JobListView.as_view(), name="job-list"),
+    path("jobs/<int:job_id>/", JobDetailView.as_view(), name="job-detail"),
+    path("jobs/<int:job_id>/apply/", JobApplyView.as_view(), name="job-apply"),
+    # Personalized match feed and explanations (Phase 5A)
+    path("me/matches/", MatchFeedView.as_view(), name="match-feed"),
+    path(
+        "me/matches/<int:job_id>/",
+        MatchDetailView.as_view(),
+        name="match-detail",
     ),
 ]

@@ -2652,3 +2652,116 @@ even if the corpus never changes again.
   when the broker is down (bounded by sweep interval); a hard cap on
   retries for a permanently failing candidate (it stays dirty and is
   retried each sweep — visible via `attempts`/`last_error`).
+
+## Phase 5A: Candidate Job Discovery and Match Feed API
+
+**Status:** Implemented
+
+### Endpoint Set and Authentication
+
+**Decision:** Four endpoints under `/api/`, all `IsAuthenticated` via the
+existing `CookieOrBearerJWTAuthentication` (cookie for browsers, Bearer
+for non-browser clients). No public/anonymous job browsing — SPEC lists
+job-feed access as a candidate permission and the project default is
+`IsAuthenticated`.
+
+- `GET /api/jobs/` — paginated eligible-job discovery.
+- `GET /api/jobs/{id}/` — single active job detail.
+- `POST /api/jobs/{id}/apply/` — record `ApplicationClick`, return the
+  ingested `application_url` (SPEC Application Flow; included in 5A per
+  product decision).
+- `GET /api/me/matches/` — ranked match feed with `status` envelope.
+- `GET /api/me/matches/{job_id}/` — match explanation + job detail.
+
+Paths follow the existing flat `/api/` convention (`auth/`, `resumes/`,
+`profile/`); `me/` mirrors the "current candidate" convention used by
+`profile/github/`.
+
+### Job Discovery Filters and Ordering
+
+**Decision:** Filters implemented only where schema data is reliable:
+`q` (title/description/requirements icontains), `company`, `location`
+(icontains), `remote_type`, `role_type` (exact enums), `skills`
+(comma-separated aliases resolved through the fixed skills dictionary to
+canonical names; ANY-match via `JobSkill`), `min_experience_years`
+(jobs with NULL or ≤ minimum), `salary_min`/`salary_max` (range-overlap
+semantics with NULL salary treated as unbounded; currency not compared —
+documented limitation). Ordering is fixed: `posted_date` DESC NULLS
+LAST, `id` ASC — deterministic across pages; no client-chosen ordering
+in this phase.
+
+### Pagination
+
+**Decision:** Hand-rolled bounded pagination mirroring the DRF
+`PageNumberPagination` envelope (`count`/`next`/`previous`/`results`).
+`page` must be ≥1 (invalid → page 1), `page_size` defaults 20 and is
+clamped to [1,50]. Out-of-range pages return empty results, not errors.
+Match feed paginates the top-50 ranked list (page_size ≤ 50).
+
+### Match Feed Semantics
+
+**Decision:** The feed NEVER computes scores in the request path. It
+reads `match:{uid}:top50` via `cache_service.get_top50_matches` and
+falls back to `matching_service.top_match_scores` (which applies
+`sponsorship.rank_with_sponsored_cap` identically). Both paths are
+re-filtered on `job__is_active` at read time so inactive jobs cannot
+leak through cache or undeleted `MatchScore` rows. Response adds
+`status: "ready"|"pending"` derived from `CandidateMatchWork` dirtiness
+(`generation > acked_generation`) — a well-defined pending signal
+without synchronous scoring.
+
+### Sponsorship Presentation
+
+**Decision:** Feed items expose `is_sponsored` and `match_percentage`
+(= `base_score × 100`, organic only). Match detail exposes
+`sponsorship.{is_sponsored, boost, boost_applied}` where `boost` is the
+job's configured `sponsored_boost` value and `boost_applied` is computed
+by `sponsorship.effective_boost` (same eligibility rules as scoring).
+`final_score` is not displayed (SPEC: ranking score is for sorting, not
+display). No sponsorship control is writable by candidates; no new
+sponsorship fields were added — no schema change, no migration.
+
+### Match Explanations
+
+**Decision:** `match.components[]` exposes the stored
+`skill_similarity`/`experience_match`/`keyword_overlap` values verbatim
+with weights (0.50/0.30/0.20) and `available` flags; NULL components are
+reported unavailable rather than fabricated. The API makes no claim that
+a candidate possesses any skill and does not infer proficiency. Match
+detail returns 404 for missing/inactive/cross-candidate matches
+identically.
+
+### Application Clicks
+
+**Decision:** `POST /api/jobs/{id}/apply/` records `ApplicationClick`
+(candidate from auth, job, IP, user-agent) and returns
+`{"application_url": ...}`. Repeated clicks allowed per SPEC; per-user
+throttle scope `job_apply` (default `30/hour`,
+`JOB_APPLY_THROTTLE_RATE`). The Job row is never mutated. Click
+analytics beyond the record itself remain out of scope.
+
+### Caching
+
+**Decision:** Job discovery uses the existing `jobs:list:{filter_hash}`
+family exactly as the Gate-5 contract requires:
+`jobs_list_generation_snapshot()` before the DB read,
+`set_jobs_list_with_generation()` after; only non-user-specific,
+JSON-safe page payloads (`count` + serialized results) are stored.
+Match feed uses the existing `match:{uid}:top50` / per-score entries
+with generation + score-epoch + matcher-identity fencing. No second
+cache system was introduced.
+
+### Alternatives Considered and Rejected
+
+- **DRF serializers/viewsets:** rejected — the codebase hand-rolls
+  response dicts in APIView classes (`resume/views.py`,
+  `github/views.py`); serializers would add a second convention.
+- **Public job discovery:** rejected — SPEC grants feed access to
+  candidates; anonymous browsing would need a new throttle scope and
+  expands exposure without product justification.
+- **Computing missing scores on read:** rejected — unbounded synchronous
+  matching in a request path violates Phase 4.2 durability design; the
+  `pending` status flag communicates the state honestly instead.
+- **Client-selectable ordering/filter hash on raw params:** rejected —
+  only validated canonical filters enter `jobs_list_filter_hash`, so
+  alias/format variants of the same query share one cache entry.

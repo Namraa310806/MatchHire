@@ -75,6 +75,12 @@ The MVP focuses on:
 - Sponsored jobs are marked as such
 - Candidate cannot create jobs
 
+**Phase 5A API:** The candidate-facing endpoints implementing this
+workflow (`GET /api/jobs/`, `GET /api/jobs/{id}/`,
+`POST /api/jobs/{id}/apply/`, `GET /api/me/matches/`,
+`GET /api/me/matches/{job_id}/`) are contracted in
+`docs/CANDIDATE_API.md`.
+
 ### Application Flow
 
 **Workflow:**

@@ -163,6 +163,7 @@ REST_FRAMEWORK = {
         "resume_upload": environ.get("RESUME_UPLOAD_THROTTLE_RATE", "10/hour"),
         "auth_token": environ.get("AUTH_THROTTLE_RATE", "20/minute"),
         "github_sync": environ.get("GITHUB_SYNC_THROTTLE_RATE", "10/hour"),
+        "job_apply": environ.get("JOB_APPLY_THROTTLE_RATE", "30/hour"),
     },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
