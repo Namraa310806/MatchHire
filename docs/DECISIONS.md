@@ -2765,3 +2765,82 @@ cache system was introduced.
 - **Client-selectable ordering/filter hash on raw params:** rejected —
   only validated canonical filters enter `jobs_list_filter_hash`, so
   alias/format variants of the same query share one cache entry.
+
+## Phase 5B: Candidate-Facing React Frontend
+
+### Frontend Stack
+
+**Decision:** Greenfield Vite + React 18 + TypeScript SPA in `frontend/`
+(React Router 7, TanStack Query 5, hand-rolled CSS, Vitest + Testing
+Library). No prior frontend existed (`frontend/` held only a README).
+
+**Rationale:** Matches the SPEC's React/React Query direction; boring,
+widely-supported tooling; no backend changes required.
+
+### API Transport and CSRF
+
+**Decision:** Centralized `fetch` client (`src/api/client.ts`) with
+`credentials: "include"`, `X-CSRFToken` header sourced from the
+`csrftoken` cookie on unsafe methods, and a single-flight silent refresh
+(`POST /api/auth/cookie/refresh/`) followed by one retry on 401.
+`VITE_API_BASE_URL` defaults to same-origin; the Vite dev server proxies
+`/api` to the backend (`VITE_API_PROXY_TARGET`, default
+`http://localhost:8000`).
+
+**Rationale:** Decision 8 cookie transport + Django CSRF requires the
+header; the backend has no CORS configuration, so the dev proxy keeps
+requests same-origin (cookies and CSRF work unchanged). Production must
+serve the SPA same-origin as the API or add CORS later — flagged, not
+silently worked around.
+
+### Session State Without `/api/me/`
+
+**Decision:** The backend exposes no "who am I" endpoint. The client
+probes an authenticated endpoint (`GET /api/me/matches/`) on load; a 401
+after the refresh attempt means anonymous → redirect to `/login`. No
+user identity is stored client-side beyond React state.
+
+**Rationale:** Adding `/api/me/` would be a new backend endpoint, which
+Phase 5B forbids without approval. The probe reuses an existing
+contract and doubles as the refresh trigger.
+
+### Registration Does Not Auto-Login
+
+**Decision:** `POST /api/auth/register/` returns the user object but sets
+no cookies; the register page redirects to `/login` after success.
+
+**Rationale:** Matches backend behavior exactly; no invented session
+semantics.
+
+### Match Feed Polling
+
+**Decision:** While `status === "pending"`, the feed refetches every 30s
+via React Query `refetchInterval`; polling pauses when the tab is hidden
+and stops on unmount/navigation. No other polling exists.
+
+**Rationale:** Conservative interval per phase spec; pending is expected
+to be short-lived (Phase 4.2 drain).
+
+### Apply Flow
+
+**Decision:** Apply is a two-step inline confirmation → `POST
+/api/jobs/{id}/apply/` → `window.open(application_url, "_blank",
+"noopener,noreferrer")`. The URL always comes from the backend response,
+never the job payload. UI copy states explicitly that MatchHire records
+an outbound click and the application is submitted on the company's
+site.
+
+**Rationale:** SPEC application flow; prevents accidental submissions and
+preserves the official destination.
+
+### Pre-existing Backend Defect Found (not fixed — out of scope)
+
+`api/migrations/0012_matchwork_and_drain_schedule.py` depends on
+`django_celery_beat` migration
+`0015_alter_clockedschedule_id_alter_crontabschedule_id_and_more`, which
+no released django-celery-beat version ships (2.1.0 lockfile tops out at
+0014; latest release 2.9.0 names it differently and requires
+Django < 6.1 while the lockfile pins Django 6.1.2). `manage.py migrate`
+fails on a clean database. The dev database only works because it was
+migrated under a different dependency state. Needs a backend-phase
+decision (fix migration dependency or pin/adjust dependency).
