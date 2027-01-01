@@ -2844,3 +2844,98 @@ Django < 6.1 while the lockfile pins Django 6.1.2). `manage.py migrate`
 fails on a clean database. The dev database only works because it was
 migrated under a different dependency state. Needs a backend-phase
 decision (fix migration dependency or pin/adjust dependency).
+
+## Phase 4.3: Migration Compatibility and Clean Database Reproducibility
+
+### Root Cause
+
+`api/migrations/0012_matchwork_and_drain_schedule.py` depended on
+`django_celery_beat` migration
+`0015_alter_clockedschedule_id_alter_crontabschedule_id_and_more`.
+That migration **does not exist in any released django-celery-beat**.
+Evidence:
+
+- The lockfile pins `django-celery-beat==2.1.0` (the only release whose
+  metadata permits the locked `Django==6.1.2`; every newer release caps
+  `django<6.1`). The PyPI 2.1.0 wheel ships migrations 0001–0014 only.
+- The file existed in `backend/.venv` but was **absent from the
+  package's `RECORD`** — it was auto-generated locally by
+  `manage.py makemigrations` on 2026-10-27 (file header) into
+  site-packages, then referenced by `api.0012`.
+- Why it was generated: the project sets
+  `DEFAULT_AUTO_FIELD = BigAutoField`, while django-celery-beat 2.1.0's
+  migrations create `AutoField` id columns and its `BeatConfig` does not
+  override `default_auto_field`. Model state (BigAutoField) therefore
+  diverged from migration state (AutoField), and `makemigrations`
+  produced exactly this `AlterField` migration — verified by re-running
+  `makemigrations --check --dry-run` with the stray file removed, which
+  regenerated the identical migration name for `django_celery_beat`.
+
+Consequence: any clean install (`uv sync` → stock 2.1.0) failed at
+migration-graph build with `NodeNotFoundError`. The dev database only
+worked because the stray file and its applied row existed locally.
+
+### Resolution
+
+1. `api.0012` dependency retargeted from the nonexistent
+   `0015_alter_clockedschedule_id_alter_crontabschedule_id_and_more` to
+   `0014_remove_clockedschedule_enabled` — the true leaf of the shipped
+   migration history. The migration's operations are unchanged; the
+   dependency edge is not persisted in any database, and `0014` is an
+   ancestor of the old (stray) node, so every database that applied
+   `api.0012` already has `0014` applied. No existing installation
+   becomes inconsistent.
+2. New `config.apps.DjangoCeleryBeatConfig` (referenced from
+   `INSTALLED_APPS` in place of the bare `"django_celery_beat"` entry)
+   pins `default_auto_field = "django.db.models.AutoField"` for the
+   beat app only. This makes beat model state identical to its shipped
+   migration state, so `makemigrations --check` is clean on a stock
+   install and no stray migration is ever regenerated. Beat scheduler
+   tables are tiny; integer primary keys are sufficient.
+3. `pyproject.toml` constraint tightened to `django-celery-beat>=2.1.0,<2.2`
+   so a future `uv lock --upgrade` cannot silently pull a release that
+   requires `Django<6.1` (all 2.2+ releases do). `uv.lock` regenerated;
+   resolved version unchanged (2.1.0).
+
+### Alternatives Considered and Rejected
+
+- **Depend on `0014` only, leave auto-field mismatch:** rejected —
+  `makemigrations --check` then reports pending changes for
+  `django_celery_beat` on every clean environment (verified), i.e. the
+  phantom migration returns.
+- **Vendor/patch the missing migration into site-packages or a fork:**
+  rejected — unrepeatable from the lockfile, violates reproducibility,
+  and adds unmaintained surface.
+- **`MIGRATION_MODULES` override copying beat history:** rejected —
+  would duplicate the entire third-party migration chain in-repo and
+  drift on upgrades.
+- **Upgrade django-celery-beat:** rejected — no release supports the
+  locked Django 6.1.2 (`>=2.9` requires `django<6.1`; 2.2+ likewise).
+- **Downgrade Django:** rejected — unrelated dependency change,
+  forbidden by phase boundaries.
+
+### Existing-Database Compatibility
+
+- Databases that applied `api.0012` under the old graph: the dependency
+  edge change is invisible to `django_migrations` (only app+name rows
+  are stored); `0014` precedes the stray node everywhere, so the graph
+  remains valid. Verified on `matchhire_mig43` (PostgreSQL) by
+  recording the stray beat migration as applied and re-running
+  `migrate` → "No migrations to apply".
+- Databases whose beat tables already have `BigAutoField` columns
+  (e.g. the dev DB, where the stray `0015` ran): Django does not
+  validate column types at runtime; `AutoField` model state vs bigint
+  columns is harmless for these small scheduler tables.
+- The stray migration **file** must not exist in an environment (it is
+  inside `.venv`, not the repo). It was removed from
+  `backend/.venv`; recreate the venv (`uv sync`) if it reappears.
+
+### Verification
+
+- Fresh PostgreSQL database `matchhire_mig43`: full `migrate` applies
+  all migrations including `api.0012`; `match_corpus_state` and
+  `match_candidate_work` tables exist; the
+  `match-work-drain-reconciliation` PeriodicTask exists exactly once on
+  a 300-second IntervalSchedule; second `migrate` is a no-op;
+  `makemigrations --check --dry-run` reports "No changes detected".
+- `uv lock --check` and `uv sync --frozen --dry-run`: clean.

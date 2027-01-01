@@ -9,7 +9,10 @@ requires-python = ">=3.12"
 dependencies = [
     "celery>=5.6.3",
     "django>=6.1.2",
-    "django-celery-beat>=2.1.0",
+    # Pinned to the 2.1.x line: newer releases cap Django < 6.1, and 2.1.0
+    # is the only release whose shipped migrations (AutoField ids) the
+    # project reconciles via config.apps.DjangoCeleryBeatConfig.
+    "django-celery-beat>=2.1.0,<2.2",
     "django-extensions>=4.1",
     "django-storages[boto3]>=1.14.6",
     "djangorestframework>=3.18.3",

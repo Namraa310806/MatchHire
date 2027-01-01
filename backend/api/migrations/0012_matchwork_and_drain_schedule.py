@@ -43,7 +43,7 @@ class Migration(migrations.Migration):
         ("api", "0011_job_domain_keywords"),
         (
             "django_celery_beat",
-            "0015_alter_clockedschedule_id_alter_crontabschedule_id_and_more",
+            "0014_remove_clockedschedule_enabled",
         ),
     ]
 

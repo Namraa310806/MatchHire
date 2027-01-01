@@ -33,7 +33,10 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "rest_framework_simplejwt.token_blacklist",
     "celery",
-    "django_celery_beat",
+    # django-celery-beat via project AppConfig: pins default_auto_field to
+    # AutoField so model state matches the package's shipped migrations
+    # (see config/apps.py and docs/DECISIONS.md, Phase 4.3).
+    "config.apps.DjangoCeleryBeatConfig",
     "api",
 ]
 
